@@ -28,6 +28,7 @@ from recipe.fully_async_policy.detach_utils import (
     prepare_single_generation_data,
     safe_create_task,
 )
+from recipe.fully_async_policy.group_filter import accepts_pass_rate
 from recipe.fully_async_policy.message_queue import MessageQueueClient
 from recipe.separation.ray_trainer import SeparateRayPPOTrainer
 
@@ -345,6 +346,11 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.pass_rate_range = config.async_training.get("pass_rate_range")
+        if self.pass_rate_range is not None:
+            if len(self.pass_rate_range) != 2 or not 0 <= self.pass_rate_range[0] <= self.pass_rate_range[1] <= 1:
+                raise ValueError("pass_rate_range must contain inclusive bounds with 0 <= low <= high <= 1")
+        self.filtered_groups = 0
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
 
         assert not self.hybrid_engine
@@ -602,7 +608,16 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # new samples to idle replicas instead of waiting for long-tail in-flight tasks.
             self._resume_event.set()
             # every time param change, reset staleness_samples
-            self.staleness_samples = len(self.active_tasks) + await self.message_queue_client.get_queue_size()
+            active_count = len(self.active_tasks)
+            if self.pass_rate_range is not None:
+                # A rejected task can still be in active_tasks until the processor reaps it.
+                active_count -= sum(
+                    task.done() and not task.cancelled() and task.exception() is None and task.result() is False
+                    for task in self.active_tasks
+                )
+            rejected_before = self.filtered_groups
+            queue_size = await self.message_queue_client.get_queue_size()
+            self.staleness_samples = active_count + queue_size - (self.filtered_groups - rejected_before)
             timing_raw = {}
             rollout_version_time = max(time.time() - self.step_start_time, 1e-6)
             if self.idle_start_time > self.step_start_time:
@@ -997,6 +1012,15 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         )
         ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)
 
+        if self.pass_rate_range is not None:
+            if not accepts_pass_rate(
+                ret.non_tensor_batch.get("acc"), self.config.actor_rollout_ref.rollout.n, *self.pass_rate_range
+            ):
+                self.filtered_groups += 1
+                self.staleness_samples -= 1
+                self.processed_sample_count += 1
+                return False
+
         rollout_sample.full_batch = ret
         # Re-set uid on output — agent loop worker returns a new DataProto without the input's non_tensor_batch
         rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
@@ -1174,6 +1198,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # counting stats
             "count/total_generated_samples": self.total_generated_samples,
             "count/staleness_samples": self.staleness_samples,
+            "count/filtered_groups": self.filtered_groups,
             "count/dropped_stale_samples": self.dropped_stale_samples,
             # static stats
             "static/max_required_samples": self.max_required_samples,

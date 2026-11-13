@@ -623,3 +623,17 @@ This example uses this recipe's fully asynchronous trainer. The separate
 [`async_flow`](../async_flow/README.md) recipe implements a four-worker pipeline,
 and [`partial_rollout`](../partial_rollout/README.md) implements synchronous
 training with interrupted and resumed rollouts.
+
+### Optional prompt-group pass-rate filter
+
+Set `'async_training.pass_rate_range=[0.2,0.8]'` on the launch command to
+admit a completed prompt group when the mean of its binary per-response
+`acc` values falls within the inclusive bounds. The reward function must
+return `acc` during rollout. Missing, incomplete, or nonbinary results
+raise an error. The default is null (disabled).
+
+With eight responses, groups with two through six correct responses pass.
+The rollout budget still counts candidate groups. Rejected groups release
+their staleness reservation and increment `count/filtered_groups`.
+Training can therefore run fewer updates, and the trainer discards a final
+incomplete batch when it receives the end signal.

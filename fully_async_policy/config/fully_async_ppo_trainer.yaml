@@ -8,6 +8,9 @@ defaults:
 
 async_training:
 
+  # Inclusive pass-rate bounds, or null to disable. Requires binary rollout-side acc.
+  pass_rate_range: null
+
   # Maximum samples staleness threshold
   staleness_threshold: 0.1
 
