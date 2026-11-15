@@ -11,6 +11,12 @@ async_training:
   # Inclusive pass-rate bounds, or null to disable. Requires binary rollout-side acc.
   pass_rate_range: null
 
+  trajectory_validity:  # 与奖励过滤独立的系统故障轨迹准入。
+    enabled: false  # 默认关闭，保留原整组生成。
+    refill_failed: false  # 开启后只补采同 prompt 的失败位置。
+    max_retries: 1  # 每个位置最多额外尝试一次。
+    min_valid_ratio: 0.5  # 原组有效比例达到此值且至少两条时保留。
+
   # Maximum samples staleness threshold
   staleness_threshold: 0.1
 

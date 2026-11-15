@@ -30,6 +30,12 @@ from recipe.fully_async_policy.detach_utils import (
 )
 from recipe.fully_async_policy.group_filter import accepts_pass_rate
 from recipe.fully_async_policy.message_queue import MessageQueueClient
+from recipe.fully_async_policy.trajectory_validity import (  # 单轨迹有效性与固定形状接口。
+    TrajectoryValidityConfig,  # 独立的开关与补采预算。
+    collect_valid_trajectories,  # 隔离单条系统故障。
+    pack_valid_group,  # 补齐不参与损失的占位。
+    validate_training_compatibility,  # 提前拒绝尚未验证的训练组合。
+)
 from recipe.separation.ray_trainer import SeparateRayPPOTrainer
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopManager
@@ -350,7 +356,19 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         if self.pass_rate_range is not None:
             if len(self.pass_rate_range) != 2 or not 0 <= self.pass_rate_range[0] <= self.pass_rate_range[1] <= 1:
                 raise ValueError("pass_rate_range must contain inclusive bounds with 0 <= low <= high <= 1")
+        self.trajectory_validity = TrajectoryValidityConfig(  # 读取独立有效性策略，不依赖奖励过滤开关。
+            **(config.async_training.get("trajectory_validity") or {})  # 默认关闭，兼容现有配置。
+        )  # 配置类校验补采预算和阈值。
+        if self.trajectory_validity.enabled:  # 开启前验证训练契约。
+            validate_training_compatibility(config)  # 不让不兼容配置运行到训练中途。
+        self.invalid_groups = 0  # 有效轨迹不足导致的整组退出。
+        self.trajectory_attempts = 0  # 包含初次生成和同 prompt 补采。
+        self.failed_trajectory_attempts = 0  # 仅统计明确的系统故障尝试。
         self.filtered_groups = 0
+        self.pending_group_ids = set()  # 记录已经占位、尚未完成交接的组。
+        self.window_used = 0  # 当前同步窗口占用；消费不直接释放。
+        self.accounting_lock = asyncio.Lock()  # 交接与重算使用独立锁，完成路径不依赖调度锁。
+        self.accounting_failed = False  # 远端交接结果不确定时阻止继续派发。
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
 
         assert not self.hybrid_engine
@@ -603,21 +621,22 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         Returns timing_raw dictionary for metrics.
         """
         async with self.lock:
-            self.paused = False
-            # Wake the drain loop in _processor_worker so it can exit early and resume submitting
-            # new samples to idle replicas instead of waiting for long-tail in-flight tasks.
-            self._resume_event.set()
-            # every time param change, reset staleness_samples
-            active_count = len(self.active_tasks)
-            if self.pass_rate_range is not None:
-                # A rejected task can still be in active_tasks until the processor reaps it.
-                active_count -= sum(
-                    task.done() and not task.cancelled() and task.exception() is None and task.result() is False
-                    for task in self.active_tasks
-                )
-            rejected_before = self.filtered_groups
-            queue_size = await self.message_queue_client.get_queue_size()
-            self.staleness_samples = active_count + queue_size - (self.filtered_groups - rejected_before)
+            if not self._uses_group_accounting():  # 禁用过滤时保留原先在查询前发出唤醒的时序。
+                self.paused = False  # 旧路径解除暂停。
+                self._resume_event.set()  # 旧路径提前通知调度器。
+            if self._uses_group_accounting():  # 启用过滤后只按业务占位重算。
+                async with self.accounting_lock:  # 与拒绝、入队交接及派发互斥。
+                    if self.accounting_failed:  # 结果不确定时不能猜测并重新开放额度。
+                        raise RuntimeError("Rollout queue handoff failed; cannot resume")  # 暴露故障。
+                    queue_size = await self.message_queue_client.get_queue_size()  # 持锁等待一致队列快照。
+                    self.window_used = len(self.pending_group_ids) + queue_size  # 排除旧窗口已消费组。
+            else:  # 未启用过滤时保留原有 Task 计数路径。
+                active_count = len(self.active_tasks)  # 旧路径仍按任务集合取快照。
+                queue_size = await self.message_queue_client.get_queue_size()  # 保留旧队列查询行为。
+                self.staleness_samples = active_count + queue_size  # 只更新旧路径计数。
+            if self._uses_group_accounting():  # 新路径完成一致重算后才开放调度。
+                self.paused = False  # 此时新额度已经就绪。
+                self._resume_event.set()  # 唤醒动作不等待任何生成任务。
             timing_raw = {}
             rollout_version_time = max(time.time() - self.step_start_time, 1e-6)
             if self.idle_start_time > self.step_start_time:
@@ -641,7 +660,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             print(
                 f"[FullyAsyncRollouter][Public][reset_staleness] "
-                f"reset staleness_samples to: {self.staleness_samples} "
+                f"reset staleness_samples to: {self._window_occupancy()} "  # 输出当前路径的权威额度。
                 f"idle_ratio: {timing_raw['fully_async/rollouter/idle_ratio']:.4f} "
                 f"step_generated_samples(this_step): {timing_raw['fully_async/rollouter/step_generated_samples']} "
                 f"rollout_resource_utilization: "
@@ -914,6 +933,44 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         max_concurrent = self.max_concurrent_samples if self.max_concurrent_samples is not None else 0
         self._active_count_history.append((time.time(), len(self.active_tasks), max_concurrent))
 
+    def _uses_group_accounting(self):  # 两种准入策略共享唯一组额度账本。
+        return self.pass_rate_range is not None or self.trajectory_validity.enabled  # 任一功能开启便启用账本。
+
+    async def _reject_group(self, rollout_sample, invalid=False):  # 集中处理整组退出，避免两类过滤重复释放。
+        async with self.accounting_lock:  # 与占位、交接和重算互斥。
+            self.pending_group_ids.remove(rollout_sample.sample_id)  # 结束唯一业务占位。
+            self.window_used -= 1  # 单条补采不走这里，整组退出才退一个名额。
+            if invalid:  # 区分系统故障不足组和奖励筛选。
+                self.invalid_groups += 1  # 不混入奖励过滤指标。
+            else:  # 完整处理后的奖励拒绝。
+                self.filtered_groups += 1  # 保留原指标语义。
+            self.processed_sample_count += 1  # 原候选已经完成处理，消耗不回退。
+        self.paused = False  # 允许调度重新检查可用额度。
+        self._resume_event.set()  # 不获取调度锁，避免与等待本任务的 processor 形成环。
+        return False  # 保留原返回约定。
+
+    def _window_occupancy(self):  # 调度与统计共享同一个额度读取入口。
+        return self.window_used if self._uses_group_accounting() else self.staleness_samples  # 禁用时走旧计数。
+
+    async def _dispatch_filtered_group(self, rollout_sample):  # 等待所有前置条件后，再原子检查并占位。
+        while True:  # 等待期间额度可能改变，因此每次唤醒都重新检查。
+            async with self.lock:  # 固定锁序：调度锁在前、记账锁在后。
+                async with self.accounting_lock:  # 防止检查与占位被重算或其他派发打断。
+                    if self.accounting_failed:  # 交接不确定时不能继续产生新占位。
+                        raise RuntimeError("Rollout queue handoff failed; dispatch stopped")  # 向调用方报告故障。
+                    if not self.paused and self.window_used < self.max_required_samples:  # 最终额度检查。
+                        self.pending_group_ids.add(rollout_sample.sample_id)  # 当前候选组正式占位。
+                        self.window_used += 1  # 在创建任务前预留一个名额。
+                        safe_create_task(  # 只登记任务，不持锁等待生成完成。
+                            self._process_single_sample_streaming(rollout_sample),  # 沿用现有组处理流程。
+                            name=rollout_sample.sample_id,  # 保持原任务命名。
+                            task_set=self.active_tasks,  # Task 集合只负责协程生命周期。
+                        )  # 创建与占位之间没有异步等待。
+                        self._record_active_count()  # 沿用原资源统计。
+                        return  # 派发完成，释放两把锁。
+                    self._resume_event.clear()  # 在受保护的检查后开始等待新的额度通知。
+            await self._resume_event.wait()  # 等待时不持有任何锁。
+
     async def _processor_worker(self):
         """
         Streaming worker coroutines, a sample is submitted for processing without waiting for batches
@@ -924,6 +981,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                     "[FullyAsyncRollouter][Processor] Received pause signal, waiting for remaining tasks to return..."
                 )
                 async with self.lock:
+                    if self._uses_group_accounting() and not await self._should_pause_generation():  # 再查拒绝释放。
+                        self.paused = False  # 消除旧暂停判断与拒绝通知之间的竞态。
+                        continue  # 已有额度，重新进入派发循环。
                     self.paused = True
                     self._resume_event.clear()
 
@@ -964,7 +1024,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # Get sample from appropriate queue and immediately mark task as done
             rollout_sample = await self.pending_queue.get()
             self.pending_queue.task_done()
-            self.staleness_samples += 1
+            if not self._uses_group_accounting():  # 新路径仅在最终派发时占位，结束标记不占位。
+                self.staleness_samples += 1  # 保留禁用过滤时的原行为。
 
             if rollout_sample is None:
                 print(
@@ -992,6 +1053,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                             await task
                         self._record_active_count()
 
+            if self._uses_group_accounting():  # 过滤路径在并发等待后重新检查窗口。
+                await self._dispatch_filtered_group(rollout_sample)  # 检查、占位、创建任务构成一次交接。
+                continue  # 避免再走旧路径创建第二个任务。
+
             # Submit single sample processing
             if self.paused:
                 await self._resume_event.wait()
@@ -1010,27 +1075,65 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
             [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
         )
-        ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)
+        if self.trajectory_validity.enabled:  # 对原定每个轨迹位置单独执行 worker RPC。
+            prompts = rollout_sample.full_batch  # 保存原组输入供失败位置有界补采。
 
-        if self.pass_rate_range is not None:
-            if not accepts_pass_rate(
-                ret.non_tensor_batch.get("acc"), self.config.actor_rollout_ref.rollout.n, *self.pass_rate_range
-            ):
-                self.filtered_groups += 1
-                self.staleness_samples -= 1
-                self.processed_sample_count += 1
-                return False
+            async def generate_one(index):  # 每次只生成一个原 prompt 的响应。
+                return await self.async_rollout_manager.generate_sequences_single(
+                    prompts.select_idxs([index])
+                )  # 原接口。
 
-        rollout_sample.full_batch = ret
-        # Re-set uid on output — agent loop worker returns a new DataProto without the input's non_tensor_batch
-        rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
-            [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
-        )
+            def unwrap_error(error):  # Ray 远程任务错误需要先看原始异常类型。
+                return error.cause if isinstance(error, ray.exceptions.RayTaskError) else error  # 未知异常仍然抛出。
+
+            group = await collect_valid_trajectories(  # 这里不持有记账锁，保留原组名额。
+                len(prompts),
+                generate_one,
+                self.trajectory_validity,
+                unwrap_error,  # 同组补采不再次派发占位。
+            )  # 未知故障与取消由收集器清理后继续传播。
+            self.trajectory_attempts += group.attempts  # 记录成功与失败的全部已完成组尝试。
+            self.failed_trajectory_attempts += group.failed_attempts  # 单独记录系统故障消耗。
+            if not group.accepted:  # 有效比例不足或少于两条有效轨迹。
+                return await self._reject_group(rollout_sample, invalid=True)  # 整组退出只释放一次。
+            if self.pass_rate_range is not None:  # 奖励过滤只针对有效轨迹，发生在补齐之前。
+                accuracy = np.concatenate(
+                    [output.non_tensor_batch.get("acc") for output in group.outputs]
+                )  # 有效评分。
+                if not accepts_pass_rate(accuracy, len(group.outputs), *self.pass_rate_range):  # 分母为有效条数。
+                    return await self._reject_group(rollout_sample)  # 不为奖励失败重采同 prompt。
+            ret = pack_valid_group(group.outputs, len(prompts), f"uid_{rollout_sample.sample_id}")  # 保持固定物理形状。
+        else:  # 关闭有效性策略时保持原整组 RPC。
+            ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)  # 原生成入口。
+            if self.pass_rate_range is not None:  # 原二值奖励过滤。
+                if not accepts_pass_rate(  # 保持原完整组校验。
+                    ret.non_tensor_batch.get("acc"),
+                    self.config.actor_rollout_ref.rollout.n,
+                    *self.pass_rate_range,  # 原分母。
+                ):  # 不满足区间则整组拒绝。
+                    return await self._reject_group(rollout_sample)  # 使用同一释放入口。
+            ret.non_tensor_batch["uid"] = np.array(  # 原路径重新写入组 UID。
+                [f"uid_{rollout_sample.sample_id}"] * len(ret),
+                dtype=object,  # 有效性路径已设置真实组与占位 UID。
+            )  # 不覆盖占位隔离标识。
+        rollout_sample.full_batch = ret  # 完整组或固定形状不足组进入原队列交接路径。
         rollout_sample.rollout_status = await self.get_statistics()
 
-        success = await self.message_queue_client.put_sample(
-            sample=ray.cloudpickle.dumps(rollout_sample),
-        )
+        if self._uses_group_accounting():  # 新路径保护整个入队确认过程。
+            async with self.accounting_lock:  # 重算不能观察远端入队与本地移除之间的状态。
+                try:  # 远端可能已插入但确认丢失，不能自动退还额度。
+                    success = await self.message_queue_client.put_sample(  # 等待确认时继续持有记账锁。
+                        sample=ray.cloudpickle.dumps(rollout_sample),  # 使用现有序列化格式。
+                    )  # False 也表示新组已入队，只是旧组被挤出。
+                except BaseException:  # 取消同样可能发生在远端提交之后。
+                    self.accounting_failed = True  # 禁止后续派发或同步恢复，保留未决占位。
+                    self._resume_event.set()  # 让等待中的派发方有机会报告故障。
+                    raise  # 原样传播异常，不假装交接成功。
+                self.pending_group_ids.remove(rollout_sample.sample_id)  # 确认后结束待交接状态，额度不变。
+        else:  # 禁用过滤时保留原队列调用。
+            success = await self.message_queue_client.put_sample(  # 沿用原返回值及统计语义。
+                sample=ray.cloudpickle.dumps(rollout_sample),  # 使用原序列化数据。
+            )  # 不接入可选账本。
         if success:
             self.total_generated_samples += 1
             self._step_generated_samples += 1
@@ -1074,28 +1177,28 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             await self.pending_queue.join()
             print("[FullyAsyncRollouter] pending_queue joined")
+            await self.message_queue_client.put_sample(sample=None)  # 仅正常结束发送 EOF；故障由 fit 向上传播。
 
         except Exception as e:
             print(f"[FullyAsyncRollouter] Streaming process exception: {e}")
             raise e
 
         finally:
-            if self.feed_task and not self.feed_task.done():
-                self.feed_task.cancel()
-                await asyncio.gather(self.feed_task, return_exceptions=True)
-
-            if self.processor_task and not self.processor_task.done():
-                self.processor_task.cancel()
-                await asyncio.gather(self.processor_task, return_exceptions=True)
-
-            self.feed_task = None
-            self.processor_task = None
-
-            # Send a finish signal
-            await self.message_queue_client.put_sample(sample=None)
-
-            async with self.lock:
-                self.running = False
+            self.running = False  # 无论队列是否可用，都先阻止监控继续运行。
+            owned_tasks = list(self.active_tasks)  # 组任务独立创建，需要显式回收。
+            for task in (self.feed_task, self.processor_task):  # 将两个直属任务加入同一回收列表。
+                if task is not None:  # 跳过不存在的引用。
+                    owned_tasks.append(task)  # 只收集任务，不在逐个收集时等待。
+            for task in owned_tasks:  # 先取消全部任务，避免父任务持锁等待尚未取消的组任务。
+                if not task.done():  # 已结束任务只需要读取结果。
+                    task.cancel()  # 请求协作式取消，不在此处等待单个任务。
+            results = await asyncio.gather(*owned_tasks, return_exceptions=True)  # 回收所有任务，保留正在传播的主错误。
+            for result in results:  # 清理异常也必须留下诊断信息。
+                if isinstance(result, Exception):  # 正常取消不是业务错误。
+                    print(f"[FullyAsyncRollouter] Task ended with error during cleanup: {result}")  # 报告二次错误。
+            self.active_tasks.clear()  # 任务已结束，再清除生命周期登记。
+            self.feed_task = None  # 清除已回收的供给任务引用。
+            self.processor_task = None  # 清除已回收的调度任务引用。
 
     async def fit(self):
         """
@@ -1120,17 +1223,20 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         try:
             # Run build and monitoring tasks concurrently
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            await asyncio.gather(generation_task, monitor_task)  # 主等待直接传播任一直属任务的异常。
         except Exception as e:
             print(f"[FullyAsyncRollouter] Asynchronous task execution error: {e}")
+            raise  # 保留原异常及 traceback，让 Main 能取消另一组件。
         finally:
-            if not generation_task.done():
-                generation_task.cancel()
-            if not monitor_task.done():
-                monitor_task.cancel()
-
-            # Wait for the task to complete
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            self.running = False  # 成功、失败或外部取消都结束本轮运行状态。
+            if not generation_task.done():  # 主等待抛错不会自动停止另一个任务。
+                generation_task.cancel()  # 让生成主任务执行所属任务清理。
+            if not monitor_task.done():  # 监控可能仍在定时等待。
+                monitor_task.cancel()  # 不为清理等待下一轮监控周期。
+            results = await asyncio.gather(generation_task, monitor_task, return_exceptions=True)  # 收集清理结果。
+            for result in results:  # 不能用二次错误替换正在传播的主异常。
+                if isinstance(result, Exception):  # 排除正常取消结果。
+                    print(f"[FullyAsyncRollouter] Child task ended with error: {result}")  # 保留故障诊断。
 
         print("[FullyAsyncRollouter] Rollouter fit completed")
 
@@ -1165,6 +1271,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
     async def _should_pause_generation(self) -> bool:
         """Determine whether the build should be paused"""
+        if self._uses_group_accounting() and self.accounting_failed:  # 未决交接不能继续调度。
+            raise RuntimeError("Rollout queue handoff failed; generation stopped")  # 避免静默停顿或错误补采。
         queue_stats = await self.message_queue_client.get_statistics()
         queue_size = queue_stats["queue_size"]
 
@@ -1176,12 +1284,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             return True
 
-        if self.staleness_samples >= self.max_required_samples:
+        if self._window_occupancy() >= self.max_required_samples:  # 新旧路径各自只有一个额度来源。
             if not self.paused:
                 print(
                     "[FullyAsyncRollouter][ShouldPause] "
                     f"due to "
-                    f"staleness_samples {self.staleness_samples} >= max_required_samples {self.max_required_samples} "
+                    f"staleness_samples {self._window_occupancy()} >= "  # 实际占用。
+                    f"max_required_samples {self.max_required_samples} "  # 配置上限。
                 )
             return True
 
@@ -1197,8 +1306,11 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "monitor/queue/mq_queue_size": queue_stats["queue_size"],
             # counting stats
             "count/total_generated_samples": self.total_generated_samples,
-            "count/staleness_samples": self.staleness_samples,
+            "count/staleness_samples": self._window_occupancy(),  # 指标与调度读取相同的额度。
             "count/filtered_groups": self.filtered_groups,
+            "count/invalid_groups": self.invalid_groups,  # 有效轨迹不足的退出组数。
+            "count/trajectory_attempts": self.trajectory_attempts,  # 含同 prompt 补采消耗。
+            "count/failed_trajectory_attempts": self.failed_trajectory_attempts,  # 已知系统故障次数。
             "count/dropped_stale_samples": self.dropped_stale_samples,
             # static stats
             "static/max_required_samples": self.max_required_samples,

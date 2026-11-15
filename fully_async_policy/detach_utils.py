@@ -130,6 +130,11 @@ def assemble_batch_from_rollout_samples(
 
     processing_times = final_batch.non_tensor_batch["processing_times"]
     tool_calls = final_batch.non_tensor_batch["tool_calls_times"]
+    valid = final_batch.non_tensor_batch.get("trajectory_valid")  # 可选轨迹有效性标记，与重排后的行对齐。
+    if valid is not None:  # 生成与版本指标只统计真实有效轨迹。
+        processing_times = processing_times[valid]  # 排除复制的占位指标。
+        tool_calls = tool_calls[valid]  # 占位不算工具调用。
+
     # Collect statistics
     processing_time_stats = {
         "processing_time/avg": np.mean(processing_times),
@@ -150,6 +155,9 @@ def assemble_batch_from_rollout_samples(
 
     param_version_start = final_batch.non_tensor_batch["min_global_steps"]
     param_version_end = final_batch.non_tensor_batch["max_global_steps"]
+    if valid is not None:  # 占位不参与落后版本统计。
+        param_version_start = param_version_start[valid]  # 筛选真实轨迹起始版本。
+        param_version_end = param_version_end[valid]  # 筛选真实轨迹结束版本。
     param_version_diff = [abs(a - b) for a, b in zip(param_version_end, param_version_start, strict=False)]
     num_diff0 = param_version_diff.count(0)
     partial_stats = {
@@ -158,7 +166,7 @@ def assemble_batch_from_rollout_samples(
         "fully_async/partial/max_partial_span": max(param_version_diff),
     }
     # add meta_info
-    trajectory_param_versions = final_batch.non_tensor_batch["max_global_steps"]
+    trajectory_param_versions = param_version_end  # 已按有效性筛选，避免把占位算成已消费轨迹。
 
     final_batch.meta_info.update(
         {

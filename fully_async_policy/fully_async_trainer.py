@@ -16,9 +16,12 @@ import asyncio
 import logging
 import os
 import time
+from dataclasses import replace  # 上游配置字段冻结，使用新实例传递损失配置。
 from datetime import datetime
+from functools import partial  # 传递固定形状轨迹的损失适配函数。
 from typing import Any
 
+import numpy as np  # 按有效轨迹标记筛选和恢复固定形状批次。
 import ray
 from omegaconf import OmegaConf, open_dict
 from recipe.fully_async_policy.detach_utils import (
@@ -27,6 +30,11 @@ from recipe.fully_async_policy.detach_utils import (
 )
 from recipe.fully_async_policy.dynamic_schedule import DynamicScheduleContext
 from recipe.fully_async_policy.message_queue import MessageQueueClient
+from recipe.fully_async_policy.trajectory_loss import trajectory_ppo_loss  # 全占位微批次零梯度处理。
+from recipe.fully_async_policy.trajectory_validity import (  # Trainer 与 Rollouter 共享启动约束。
+    TrajectoryValidityConfig,  # 固定形状有效轨迹配置。
+    validate_training_compatibility,  # 拒绝未验证的损失或分组方式。
+)
 from recipe.separation.ray_trainer import SeparateRayPPOTrainer
 from tqdm import tqdm
 
@@ -71,6 +79,11 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
         self.config = config
+        self.trajectory_validity = TrajectoryValidityConfig(  # 独立读取有效性开关。
+            **(config.async_training.get("trajectory_validity") or {})  # 缺省保持原行为。
+        )  # 配置在初始化时校验。
+        if self.trajectory_validity.enabled:  # 两端都验证，避免仅在一端启用不兼容训练。
+            validate_training_compatibility(config)  # 明确首版支持范围。
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert not self.hybrid_engine
@@ -437,6 +450,17 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         )
 
         queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]
+        if self.trajectory_validity.enabled:  # 队列是跨进程数据边界，验证有效性契约。
+            for sample in queue_samples:  # 每个 prompt 组独立检查。
+                valid = sample.full_batch.non_tensor_batch.get("trajectory_valid")  # 读取随组传递的有效行标记。
+                if valid is None or len(valid) != self.config.actor_rollout_ref.rollout.n:  # 必须保持物理组大小。
+                    raise ValueError(
+                        "trajectory validity requires fixed-size groups with trajectory_valid"
+                    )  # 拒绝错配。
+                if np.count_nonzero(valid) < 2:  # 队列不应出现无有效 GRPO 统计的组。
+                    raise ValueError("trajectory validity requires at least two valid rows per group")  # 不静默接受。
+                if sample.full_batch.batch["response_mask"][~valid].sum().item() != 0:  # 占位必须无损失。
+                    raise ValueError("padding trajectories must have zero response_mask")  # 防止无效样本参与更新。
         # Assemble batch - now working directly with RolloutSample objects
         if self.config.trainer.balance_batch:
             batch = assemble_batch_from_rollout_samples(queue_samples, self.tokenizer, self.config, self._balance_batch)
@@ -483,6 +507,17 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         self.actor_wg = self.all_wg[str(self.train_role)]
         self.actor_wg.init_model()
         self.actor_rollout_wg = self.actor_wg  # to be compatible with the functions that not be modified
+        if self.trajectory_validity.enabled:  # 全占位微批次不能交给 bypass 的非空掩码断言。
+            actor_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.actor)  # 保留原损失配置。
+            correction = self.config.algorithm.get("rollout_correction")  # 远程配置在初始化后不共享本地修改。
+            if correction and correction.get("bypass_mode", False):  # 与后续 apply_bypass_mode 使用相同配置。
+                policy_loss = replace(  # 不直接修改冻结的 PolicyLossConfig 字段。
+                    actor_config.policy_loss,
+                    loss_mode="bypass_mode",
+                    rollout_correction=correction,  # 保留原配置。
+                )  # 为配方默认 bypass 路径构造独立配置。
+                actor_config = replace(actor_config, policy_loss=policy_loss)  # 其他 Actor 配置保持不变。
+            self.actor_wg.set_loss_fn(partial(trajectory_ppo_loss, actor_config))  # 复用已有远程损失注册接口。
 
     async def init_workers(self):
         """Initialize distributed training workers using Ray backend.
@@ -1029,6 +1064,41 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             )
 
         return self.current_param_version
+
+    def _fit_compute_advantage(self, batch):  # 只让真实有效轨迹参与奖励处理、KL 控制和 GRPO 统计。
+        if not self.trajectory_validity.enabled:  # 关闭策略时完全沿用父类。
+            return super()._fit_compute_advantage(batch)  # 不改变旧算法路径。
+        indices = np.flatnonzero(batch.non_tensor_batch["trajectory_valid"])  # 按实际重排后的有效标记选行。
+        valid_batch = batch.select_idxs(indices)  # 为优势计算建立只含有效轨迹的批次。
+        full_rewards = self.reward_tensor  # 保留固定形状奖励供后续日志与训练生命周期使用。
+        full_extra = self.reward_extra_infos_dict  # 保留完整输出字段，不污染其他阶段。
+        self.reward_tensor = full_rewards[indices]  # 父类奖励与输入行数保持一致。
+        self.reward_extra_infos_dict = {
+            key: np.asarray(value)[indices] for key, value in full_extra.items()
+        }  # 同步筛选。
+        try:  # 即使计算失败也恢复原有 Trainer 状态。
+            valid_batch = super()._fit_compute_advantage(valid_batch)  # 使用原 KL 与 GRPO 实现，不复制算法。
+        finally:  # 恢复完整批次相关状态。
+            self.reward_tensor = full_rewards  # 不让后续日志误读短批次。
+            self.reward_extra_infos_dict = full_extra  # 原字段仍与物理批次对齐。
+        batch.non_tensor_batch.update({key: np.asarray(value) for key, value in full_extra.items()})  # 保留奖励元数据。
+        for key in ("token_level_scores", "token_level_rewards", "advantages", "returns", "rollout_is_weights"):
+            if key in valid_batch.batch:  # 只散射父类实际产生的训练字段。
+                values = valid_batch.batch[key]  # 有效轨迹的真实计算结果。
+                padded = values.new_zeros((len(batch), *values.shape[1:]))  # 占位奖励、优势与权重贡献均为零。
+                padded[indices] = values  # 按原物理位置恢复有效行。
+                batch.batch[key] = padded  # 训练仍保持原定固定形状。
+        return batch  # 后续 Actor 更新消费固定形状、有效损失掩码的批次。
+
+    def _fit_collect_metrics(self, batch):  # 数据质量指标只统计有效轨迹，不把占位当成已训练样本。
+        if self.trajectory_validity.enabled:  # 不改变禁用时的统计路径。
+            valid = batch.non_tensor_batch["trajectory_valid"]  # 标记随均衡重排保持对齐。
+            self.metrics["fully_async/count/valid_trajectories"] = int(np.count_nonzero(valid))  # 本批有效条数。
+            self.metrics["fully_async/count/padding_trajectories"] = int(
+                len(valid) - np.count_nonzero(valid)
+            )  # 占位数。
+            batch = batch.select_idxs(np.flatnonzero(valid))  # 仅对指标建立视图，不改变训练批次。
+        return super()._fit_collect_metrics(batch)  # 沿用原数据、时序与方差指标计算。
 
     def _collect_metrics_from_samples(self, batch, metrics):
         """

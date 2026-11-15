@@ -637,3 +637,68 @@ The rollout budget still counts candidate groups. Rejected groups release
 their staleness reservation and increment `count/filtered_groups`.
 Training can therefore run fewer updates, and the trainer discards a final
 incomplete batch when it receives the end signal.
+
+### Optional system-failure trajectory handling (prototype)
+
+Enable `async_training.trajectory_validity.enabled=true` to generate each response
+through a separate single-row worker request. Built-in `TimeoutError` and
+`ConnectionError` (including the cause of a Ray task error) mark that slot as
+failed. Incorrect answers and zero rewards remain valid trajectories. Unknown
+exceptions, actor death, malformed outputs and cancellation propagate; this
+prototype does not classify every backend/SDK exception as recoverable.
+
+`refill_failed=true` retries only failed slots of the same prompt, with at most
+`max_retries` additional attempts per slot. Successful slots are retained. A group
+of size `n` therefore starts at most `n * (1 + max_retries)` worker requests when
+refill is enabled, or `n` otherwise. These requests may themselves contain several
+agent turns; this is not a token or HTTP-call budget. There is no new wall-clock
+timeout; retry limits cannot terminate a worker request that never returns.
+
+After retries, retain a group with at least two valid responses and
+`valid_count / n >= min_valid_ratio` (default `0.5`). With `n=8`, four valid
+responses pass and three fail. The optional pass-rate filter then uses only
+valid responses as its denominator. Padding does not enter that decision.
+
+Accepted groups have exactly `n` physical rows. Missing positions copy a
+forward-compatible input row, carry `trajectory_valid=false`, have isolated UIDs,
+and receive zero response masks and rewards. Trainer reward/KL and GRPO statistics
+use only valid rows; outputs are scattered back into the fixed-size batch.
+The actor loss adapter produces a graph-connected zero loss for all-padding
+microbatches and delegates nonempty microbatches to the upstream PPO loss.
+Padding still consumes forward computation and memory.
+
+Initial supported settings are ordinary GRPO, `actor.loss_agg_mode=token-mean`,
+PPO-clip with vanilla or bypass loss, and `async_training.require_batches=1`.
+The last restriction prevents a shuffled update mini-batch consisting entirely
+of padding, where optimizer momentum or weight decay could still move parameters.
+Rollout IS/RS, batch-normalized importance weights, prefix grouping and
+distillation are rejected when this feature is enabled. Existing DP and
+microbatch divisibility requirements still apply.
+
+A candidate prompt occupies one window slot throughout its retries. Rejecting
+the entire group releases that slot once; the existing dispatcher may use it for
+a **new prompt**, subject to the remaining candidate budget and original sync
+controls. `rollout.total_rollout_steps` still limits candidate prompts; same-prompt
+retries add trajectory requests rather than candidate prompts. Attempt counters
+report groups whose collection completed, including rejected groups; an aborted
+collection is not included in those counters. This does not promise unchanged
+Trainer waiting time or validate distributed staleness behavior.
+
+Offline checks (from this recipe checkout, with pytest/numpy/torch installed):
+
+```bash
+# VERL_SOURCE_REPO must point to a local Git repository containing REQUIRED_VERL.txt's commit.
+VERL_SOURCE_REPO=/path/to/verl python -m pytest -q fully_async_policy/unittest/test_group_filter.py fully_async_policy/unittest/test_window_accounting.py fully_async_policy/unittest/test_fit_lifecycle.py fully_async_policy/unittest/test_trajectory_validity.py
+```
+
+The numerical tests execute the pinned upstream GRPO, vanilla PPO and bypass PPO-clip functions
+with real PyTorch autograd. They compare 4/5/8 valid rows, unequal response lengths,
+and simulated DP scaling factors 1/2/4. Ray transport, DataProto/TensorDict
+serialization, actual FSDP/Megatron backward collectives,
+optimizer updates and GPU training still require integration validation.
+Without `VERL_SOURCE_REPO`, those eighteen numerical cases are explicitly skipped.
+
+Bypass sequence-level diagnostic metrics (for example PPL) still use upstream
+aggregation and can include padding rows; they must not be interpreted as
+valid-trajectory-only metrics. The equivalence checks concern GRPO advantages,
+policy loss and parameter gradients, not every logged diagnostic.
