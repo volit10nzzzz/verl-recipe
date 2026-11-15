@@ -24,6 +24,10 @@ from omegaconf import OmegaConf
 from recipe.fully_async_policy.fully_async_rollouter import FullyAsyncRollouter
 from recipe.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
 from recipe.fully_async_policy.message_queue import MessageQueue, MessageQueueClient
+from recipe.fully_async_policy.trajectory_validity import (  # 创建 Worker 前检查固定形状策略边界。
+    validate_model_compatibility,  # 核对解析后的真实模型架构。
+    validate_training_compatibility,  # 原配置中可提前发现的冲突。
+)
 from recipe.separation.utils import create_resource_pool_manager, create_role_worker_mapping
 
 from verl.experimental.reward_loop import migrate_legacy_reward_impl
@@ -54,16 +58,25 @@ class FullyAsyncTaskRunner:
         OmegaConf.resolve(config)
 
         print("[ASYNC MAIN] Initializing model and tokenizer...")
-        local_path = copy_to_local(
-            config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
-        )
-        from verl.utils import hf_processor, hf_tokenizer
+        if (config.async_training.get("trajectory_validity") or {}).get("enabled", False):  # 默认关闭时保持原路径。
+            validate_training_compatibility(config)  # 在加载外部库或远程模型代码之前拒绝已知冲突。
+            from verl.utils.config import omega_conf_to_dataclass  # 使用与真实 Worker 相同的解析实现。
+            from verl.workers.config import HFModelConfig  # 不根据模型路径名猜测架构。
 
-        trust_remote_code = config.data.get("trust_remote_code", False)
-        tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+            model = omega_conf_to_dataclass(
+                config.actor_rollout_ref.model, dataclass_type=HFModelConfig
+            )  # 有效模型配置。
+            validate_model_compatibility(model)  # 未知、MoE、MTP 和自定义架构不能进入 Worker 初始化。
+            tokenizer, processor = model.tokenizer, model.processor  # 复用此次解析已创建的对象，不重复加载。
+        else:  # 未启用有效性功能时保持既有 tokenizer 和 processor 的加载行为。
+            local_path = copy_to_local(  # 仅调整缩进，继续使用原模型路径。
+                config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
+            )  # 原本地模型复制入口。
+            from verl.utils import hf_processor, hf_tokenizer  # 原工具函数。
 
-        # Used for multimodal LLM, could be None
-        processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
+            trust_remote_code = config.data.get("trust_remote_code", False)  # 原数据配置控制 tokenizer。
+            tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)  # 原 tokenizer 初始化。
+            processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)  # 原 processor。
 
         self.components["tokenizer"] = tokenizer
         self.components["processor"] = processor

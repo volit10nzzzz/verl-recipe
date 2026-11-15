@@ -102,6 +102,23 @@ def pack_valid_group(outputs, group_size, group_uid):  # 把有效轨迹与无�
 
 
 def validate_training_compatibility(config):  # 在启用功能时拒绝尚未验证的训练组合。
+    skip = (config.get("skip") or {}).get("async_rollout") or {}  # 单条请求不能共享原组级缓存键。
+    if skip.get("enable", False):  # 先拒绝冲突，避免将其他槽位缓存当成新的有效轨迹。
+        raise ValueError("trajectory validity does not support skip.async_rollout")  # 默认关闭 Skip 不受影响。
+    actor = config.actor_rollout_ref.actor  # 与实际 Worker 使用同一个后端选择字段。
+    if actor.get("strategy", "fsdp") not in {"fsdp", "fsdp2"}:  # 先限制为无 Megatron 路由副作用的实现范围。
+        raise ValueError("trajectory validity currently requires FSDP/FSDP2")  # 不静默修改训练后端。
+    for key in ("fsdp_config", "engine"):  # 兼容原始及已转换的引擎配置入口。
+        if ((actor.get(key) or {}).get("qat") or {}).get("enable", False):  # QAT 可能有独立前向状态更新。
+            raise ValueError("trajectory validity does not yet support QAT")  # 不将主损失等价外推到量化状态。
+    model = config.actor_rollout_ref.get("model") or {}  # 此处只读原配置，不下载或执行模型代码。
+    if not model.get("load_tokenizer", True):  # 主入口需要复用解析器生成的 tokenizer，不能传出 None。
+        raise ValueError("trajectory validity requires model.load_tokenizer=true")  # 明确拒绝冲突配置。
+    if model.get("trust_remote_code", False) or model.get("external_lib"):  # 必须在解析 HFModelConfig 前拒绝。
+        raise ValueError("trajectory validity requires standard model code")  # 自定义实现需要单独验证。
+    mtp = model.get("mtp") or {}  # 辅助训练或生成目标未纳入当前掩码证明。
+    if any(mtp.get(key, False) for key in ("enable", "enable_train", "enable_rollout")):  # 不接受矛盾配置组合。
+        raise ValueError("trajectory validity does not yet support MTP")  # 不静默关闭辅助目标。
     if str(config.algorithm.adv_estimator) != "grpo":  # 目前只证明普通 GRPO 的组统计隔离。
         raise ValueError("trajectory validity currently requires adv_estimator=grpo")  # 不宣称其他估计器兼容。
     if config.actor_rollout_ref.actor.loss_agg_mode != "token-mean":  # 固定样本分母会稀释不足组梯度。
@@ -126,3 +143,26 @@ def validate_training_compatibility(config):  # 在启用功能时拒绝尚未�
     loss_mode = config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla")  # 原策略损失入口。
     if loss_mode not in {"vanilla", "bypass_mode"}:  # 其他策略可能包含独立的样本聚合。
         raise ValueError("trajectory validity currently supports vanilla or bypass_mode policy loss")  # 明确范围。
+
+
+def validate_model_compatibility(model):  # 主入口在创建 Worker 前检查解析后的真实 HF 模型配置。
+    supported = {  # 明确的首版支持范围，不根据模型路径名推断是否为 MoE。
+        "llama": ("LlamaForCausalLM", "LlamaConfig"),  # 标准 dense Llama。
+        "qwen2": ("Qwen2ForCausalLM", "Qwen2Config"),  # 标准 dense Qwen2。
+        "qwen3": ("Qwen3ForCausalLM", "Qwen3Config"),  # 不包含 qwen3_moe。
+    }  # 扩展架构前需要补充兼容性证据。
+    hf = model.hf_config  # 上游 HFModelConfig 已应用 override_config。
+    kind = getattr(hf, "model_type", None)  # 读取有效模型类型，而非顶层 language_model 标签。
+    architecture, class_name = supported.get(kind, (None, None))  # 未知类型不会落入默认支持。
+    expected_module = f"transformers.models.{kind}.configuration_{kind}"  # 标准配置类的实际模块路径。
+    if (  # 同时核对类身份信息，防止只覆盖两个字符串便误把 MoE 当成 dense。
+        architecture is None  # 不在支持列表内。
+        or getattr(hf, "architectures", None) != [architecture]  # 一个明确的标准因果语言模型。
+        or type(hf).__name__ != class_name  # 配置类不能与声明的模型类型矛盾。
+        or type(hf).__module__ != expected_module  # 不接受自定义同名配置类。
+    ):
+        raise ValueError("trajectory validity requires a supported standard dense Llama/Qwen2/Qwen3 model")
+    if model.trust_remote_code or model.external_lib:  # 再检查解析后配置，保持边界契约。
+        raise ValueError("trajectory validity requires standard dense model code")  # 不忽略有效配置中的自定义项。
+    if any(getattr(model.mtp, key, False) for key in ("enable", "enable_train", "enable_rollout")):  # 有效 MTP 配置。
+        raise ValueError("trajectory validity does not yet support MTP")  # 不把辅助目标当作普通 PPO。

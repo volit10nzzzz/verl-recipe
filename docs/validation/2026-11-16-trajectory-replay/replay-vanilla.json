@@ -1,0 +1,140 @@
+{
+  "groups": [
+    {
+      "group": "half",
+      "attempts": 8,
+      "slot_attempts": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "window_used": 1,
+      "queue_size": 0
+    },
+    {
+      "group": "under",
+      "attempts": 8,
+      "slot_attempts": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "window_used": 1,
+      "queue_size": 0
+    },
+    {
+      "group": "full",
+      "attempts": 8,
+      "slot_attempts": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "window_used": 2,
+      "queue_size": 0
+    },
+    {
+      "group": "retry",
+      "attempts": 10,
+      "slot_attempts": {
+        "0": 2,
+        "1": 2,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "window_used": 3,
+      "queue_size": 0
+    },
+    {
+      "group": "reward_reject",
+      "attempts": 8,
+      "slot_attempts": {
+        "0": 1,
+        "1": 1,
+        "2": 1,
+        "3": 1,
+        "4": 1,
+        "5": 1,
+        "6": 1,
+        "7": 1
+      },
+      "window_used": 3,
+      "queue_size": 0
+    }
+  ],
+  "accepted_groups": 3,
+  "invalid_groups": 1,
+  "reward_rejected_groups": 1,
+  "attempts": 42,
+  "failed_attempts": 12,
+  "used_before_reset": 3,
+  "used_after_reset": 0,
+  "kind": "offline_simulation",
+  "policy_loss": "vanilla",
+  "physical_rows": 24,
+  "valid_rows": 19,
+  "padding_rows": 5,
+  "loss": -0.007565111887576713,
+  "reference_loss": -0.007565111887576731,
+  "max_gradient_error": 1.734723475976807e-17,
+  "max_parameter_error": 0.0,
+  "passed": true,
+  "boundaries": {
+    "real": [
+      "rollouter processor and dispatch methods",
+      "queue methods and trainer fetch/assembly",
+      "group packing",
+      "trainer advantage methods",
+      "pinned GRPO/PPO/entropy/KL",
+      "PyTorch autograd",
+      "CPU AdamW"
+    ],
+    "substituted": [
+      "Ray",
+      "model service",
+      "DataProto/TensorDict shells",
+      "device initialization"
+    ],
+    "not_run": [
+      "GPU",
+      "distributed collectives",
+      "real model training",
+      "performance"
+    ]
+  },
+  "upstream_commit": "1876b06d0a3e4e71e06230be10af14492ca8a75b",
+  "recipe_head": "102fdc089d64f18c2a31462205218ff6bee6a412",
+  "source_sha256": {
+    "trajectory_validity.py": "1929754c9a362e4c63e2d50c72e230ef0a6cafb05e3bd2d0a271e0f009929f34",
+    "trajectory_loss.py": "997fc508d20a667c21adc4ac2bf695c53975f50c3742b908bb15a9f4ef9650c0",
+    "fully_async_main.py": "402b37b3042dfd9c4c75ab763dc251f198a7a5b236957fc94eda07b9885cac98",
+    "fully_async_rollouter.py": "e0f41f71b4aa206a390bb6d567059165daab2f997414f4f6e9dac19b17e69496",
+    "fully_async_trainer.py": "9a38d3a372aa7b1765e957f78d282241260ae7bc74d0c73f708cff2e7a7a7eac",
+    "detach_utils.py": "453b506e387562c550521c03526c29b45890a3560599be53f9cc85c1207bdfe7",
+    "message_queue.py": "e26e8144427a18f396be7d23c38b0afdab7b6f728905b6a4c06bcaf891c84791",
+    "group_filter.py": "6f2577295bd503b4c56afdee27c18dcd6c86c2abba950f8e207adbfcd675f01a",
+    "../separation/ray_trainer.py": "8d7ad72824f17f57d71664c1d4aa68c44571c66e34984286d2fd9adc9de540f8",
+    "unittest/test_window_accounting.py": "e1f63f0d7f3f571dcb761230f962e3d6ff5adaaa03c3ded64a006f6e8b59ced9",
+    "unittest/test_trajectory_validity.py": "bc8354eb0a8268b5633b918cb651bb0c5d038993ef06ae530a3db474287db1b1",
+    "unittest/test_trajectory_replay.py": "9238c3cbb4835f37a808f709b46103333bc451c5c3e64d54ba5c015d84e19e64"
+  }
+}

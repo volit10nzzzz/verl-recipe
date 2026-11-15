@@ -624,6 +624,19 @@ This example uses this recipe's fully asynchronous trainer. The separate
 and [`partial_rollout`](../partial_rollout/README.md) implements synchronous
 training with interrupted and resumed rollouts.
 
+### Prototype scope and review status
+
+The first version covers binary success-rate group filtering and optional
+system-failure trajectory handling, including bounded failed-slot retries,
+partial-group admission, fixed-shape padding and window accounting. A normalized
+reward-range selector is outside this version and is not implemented.
+
+This branch is an audit checkpoint, not a claim of completed distributed
+integration. Offline evidence is recorded in
+[the replay report](../docs/validation/2026-11-16-trajectory-replay/README.md).
+Line-by-line teaching comments remain until the author completes the audit.
+Real container/Ray/FSDP integration and timing measurements are still pending.
+
 ### Optional prompt-group pass-rate filter
 
 Set `'async_training.pass_rate_range=[0.2,0.8]'` on the launch command to
@@ -672,8 +685,12 @@ PPO-clip with vanilla or bypass loss, and `async_training.require_batches=1`.
 The last restriction prevents a shuffled update mini-batch consisting entirely
 of padding, where optimizer momentum or weight decay could still move parameters.
 Rollout IS/RS, batch-normalized importance weights, prefix grouping and
-distillation are rejected when this feature is enabled. Existing DP and
-microbatch divisibility requirements still apply.
+distillation are rejected when this feature is enabled. The first version also
+requires FSDP/FSDP2 with a standard dense Llama, Qwen2 or Qwen3 configuration. The main entry checks the parsed model configuration before
+creating workers. Skip asynchronous rollout caching, Megatron/MoE, MTP, QAT,
+custom model code and `model.load_tokenizer=false` are rejected. These guards
+limit the prototype's scope; they do not establish real-device compatibility.
+Existing DP and microbatch divisibility requirements still apply.
 
 A candidate prompt occupies one window slot throughout its retries. Rejecting
 the entire group releases that slot once; the existing dispatcher may use it for
@@ -688,17 +705,23 @@ Offline checks (from this recipe checkout, with pytest/numpy/torch installed):
 
 ```bash
 # VERL_SOURCE_REPO must point to a local Git repository containing REQUIRED_VERL.txt's commit.
-VERL_SOURCE_REPO=/path/to/verl python -m pytest -q fully_async_policy/unittest/test_group_filter.py fully_async_policy/unittest/test_window_accounting.py fully_async_policy/unittest/test_fit_lifecycle.py fully_async_policy/unittest/test_trajectory_validity.py
+VERL_SOURCE_REPO=/path/to/verl python -m pytest -q fully_async_policy/unittest/test_*.py
 ```
 
-The numerical tests execute the pinned upstream GRPO, vanilla PPO and bypass PPO-clip functions
-with real PyTorch autograd. They compare 4/5/8 valid rows, unequal response lengths,
-and simulated DP scaling factors 1/2/4. Ray transport, DataProto/TensorDict
-serialization, actual FSDP/Megatron backward collectives,
-optimizer updates and GPU training still require integration validation.
-Without `VERL_SOURCE_REPO`, those eighteen numerical cases are explicitly skipped.
+The numerical tests execute the pinned upstream GRPO, vanilla PPO and bypass
+PPO-clip functions with real PyTorch autograd. They compare 4/5/8 valid rows,
+unequal response lengths and simulated DP scaling factors 1/2/4. The synthetic
+trajectory replay additionally runs real dispatch, queue consumption, group
+assembly and advantage methods, then compares CPU loss, gradients and one AdamW
+update against a valid-only reference. It covers failed-slot retries, partial
+groups, whole-group rejection and incomplete-batch EOF handling. It does not run
+full `fit_step`, real model services, Ray transport, DataProto/TensorDict
+serialization, actual FSDP collectives, GPU training or weight synchronization.
+Without `VERL_SOURCE_REPO`, the eighteen numerical cases and three replay cases
+are explicitly skipped. Set `TRAJECTORY_REPLAY_REPORT_DIR` to save replay JSON
+with source hashes; otherwise reports go to pytest's temporary directory.
 
-Bypass sequence-level diagnostic metrics (for example PPL) still use upstream
-aggregation and can include padding rows; they must not be interpreted as
-valid-trajectory-only metrics. The equivalence checks concern GRPO advantages,
-policy loss and parameter gradients, not every logged diagnostic.
+The validity loss adapter suppresses the `rollout_corr/` diagnostic family,
+including sequence PPL, because upstream aggregation can include padding rows.
+It preserves the upstream main loss and other loss metrics. These diagnostics
+are unavailable while this feature is enabled; they are not corrected metrics.
