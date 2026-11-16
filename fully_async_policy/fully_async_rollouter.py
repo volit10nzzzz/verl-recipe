@@ -28,8 +28,15 @@ from recipe.fully_async_policy.detach_utils import (
     prepare_single_generation_data,
     safe_create_task,
 )
-from recipe.fully_async_policy.group_filter import accepts_pass_rate
+from recipe.fully_async_policy.group_filter import (  # 两种判定共用组级后续处理。
+    NormalizedRewardRangeConfig,  # 固定上下界与极差阈值。
+    NormalizedRewardThresholdConfig,  # 业务阈值标签配置。
+    accepts_normalized_range,  # 连续奖励差异判定。
+    accepts_pass_rate,  # 原二值成功率判定。
+    normalized_success_labels,  # 连续奖励转二值标签。
+)
 from recipe.fully_async_policy.message_queue import MessageQueueClient
+from recipe.fully_async_policy.training_budget import training_budget  # 独立推导训练更新预算。
 from recipe.fully_async_policy.trajectory_validity import (  # 单轨迹有效性与固定形状接口。
     TrajectoryValidityConfig,  # 独立的开关与补采预算。
     collect_valid_trajectories,  # 隔离单条系统故障。
@@ -356,6 +363,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         if self.pass_rate_range is not None:
             if len(self.pass_rate_range) != 2 or not 0 <= self.pass_rate_range[0] <= self.pass_rate_range[1] <= 1:
                 raise ValueError("pass_rate_range must contain inclusive bounds with 0 <= low <= high <= 1")
+        range_config = config.async_training.get("normalized_reward_range")  # 默认 None 保留原路径。
+        if range_config is not None and self.pass_rate_range is not None:  # 首版明确选择一种奖励策略。
+            raise ValueError("Choose either pass_rate_range or normalized_reward_range")  # 不隐式叠加两个筛选规则。
+        self.normalized_reward_range = (  # 开启时先校验已知边界和阈值。
+            NormalizedRewardRangeConfig(**range_config) if range_config is not None else None
+        )  # 空字典不是关闭，缺少必要上下界会直接报告配置错误。
+        threshold_config = config.async_training.get("normalized_reward_threshold")  # 默认使用原生 acc。
+        if threshold_config is not None and self.pass_rate_range is None:  # 标签必须交给成功率策略使用。
+            raise ValueError("normalized_reward_threshold requires pass_rate_range")  # 禁止无作用的配置。
+        self.normalized_reward_threshold = (  # 已有互斥校验保证不同时开启极差策略。
+            NormalizedRewardThresholdConfig(**threshold_config) if threshold_config is not None else None
+        )  # 阈值和上下界必须由业务显式提供。
         self.trajectory_validity = TrajectoryValidityConfig(  # 读取独立有效性策略，不依赖奖励过滤开关。
             **(config.async_training.get("trajectory_validity") or {})  # 默认关闭，兼容现有配置。
         )  # 配置类校验补采预算和阈值。
@@ -369,6 +388,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.window_used = 0  # 当前同步窗口占用；消费不直接释放。
         self.accounting_lock = asyncio.Lock()  # 交接与重算使用独立锁，完成路径不依赖调度锁。
         self.accounting_failed = False  # 远端交接结果不确定时阻止继续派发。
+        self.target_prompt_groups = config.async_training.get("target_prompt_groups")  # 可选的完整训练组目标。
+        self.accepted_groups = 0  # 累计成功交接的合格组数，与候选消耗分开。
+        self.candidate_count = 0  # feed 登记即计费，恢复时不能重复计费。
+        self.candidate_inputs = {}  # 尚未完成的候选输入，包含排队和正在生成的组。
+        self.restored_candidates = []  # 恢复时先重放已计费但未派发的候选。
+        self.generation_error = None  # 生命周期清理后仍保留生成失败，禁止写出伪成功快照。
+        self.checkpointing = False  # 快照期间禁止读取新数据及派发。
+        self.checkpoint_ready = asyncio.Event()  # 不持锁等待快照结束。
+        self.checkpoint_ready.set()  # 正常运行允许供给与派发。
+        self.feed_finished = False  # 记录候选源是否已经结束。
+        self.current_epoch = 0  # 恢复时不从第零个 epoch 再次开始。
+
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
 
         assert not self.hybrid_engine
@@ -446,6 +477,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         # required_samples use ppo_mini_batch_size*require_batches as the minimum number of samples.
         self.require_batches = config.async_training.require_batches
         self.required_samples = config.actor_rollout_ref.actor.ppo_mini_batch_size * self.require_batches
+        self.total_train_steps = training_budget(  # Actor 初始化前即可读取正确单位的训练步数。
+            self.target_prompt_groups, self.total_rollout_steps, self.required_samples
+        )  # 资源耗尽可能使实际更新少于目标。
         self.concurrent_samples_per_replica: int = config.async_training.get("concurrent_samples_per_replica", 16)
         self.max_required_samples = None
         self.max_concurrent_samples = None
@@ -519,10 +553,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 * (self.staleness_threshold + 1)
                 * self.config.async_training.trigger_parameter_sync_step
             )
-            self.total_train_steps = int(
-                self.total_rollout_steps
-                / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
-            )
+            # total_train_steps 已在构造时按 Trainer 更新步计算，不按同步周期重新折算。
 
             self.max_concurrent_samples = (
                 self.llm_server_manager.get_active_server_count() * self.concurrent_samples_per_replica
@@ -686,79 +717,169 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             val_metrics: dict = self._validate()
         return timing_raw | val_metrics
 
-    async def save_checkpoint(self, local_global_step_folder: str):
-        # WARNING!: Due to the asynchronous nature, there are some in-flight samples
-        # (pending/cancel/result queue and message queue).
-        # Therefore, directly saving the state of the dataloader will result in losing these
-        # samples when resuming training.
-        # TODO: Implement dataloader recovery without losing in-flight samples.
-        from verl.utils.fs import local_mkdir_safe
+    def _checkpoint_budget_signature(self):  # 恢复时禁止改变预算语义导致重复或超额训练。
+        return {  # 这些字段决定保存计数的单位。
+            "pass_rate_range": None
+            if self.pass_rate_range is None
+            else list(self.pass_rate_range),  # 不改变已入队组的准入契约。
+            "normalized_reward_threshold": None
+            if self.normalized_reward_threshold is None
+            else vars(self.normalized_reward_threshold),  # 不允许恢复时改变业务成功定义。
+            "normalized_reward_range": None
+            if self.normalized_reward_range is None
+            else vars(self.normalized_reward_range),  # 恢复保留同一连续判定。
+            "trajectory_validity": {  # 已保存占位行必须继续使用相同有效性与损失掩码策略。
+                "enabled": self.trajectory_validity.enabled,  # 禁止恢复后关闭占位隔离。
+                "refill_failed": self.trajectory_validity.refill_failed,  # 补采开关属于资源契约。
+                "max_retries": self.trajectory_validity.max_retries,  # 不改变后续轨迹尝试上限。
+                "min_valid_ratio": self.trajectory_validity.min_valid_ratio,  # 不改变不足组准入边界。
+            },  # 恢复不支持静默迁移策略。
+            "candidate_limit": self.total_rollout_steps,  # 候选预算不能恢复时偷偷重置。
+            "target_prompt_groups": self.target_prompt_groups,  # 可选训练目标。
+            "required_samples": self.required_samples,  # Trainer 一批的组数。
+            "group_size": self.config.actor_rollout_ref.rollout.n,  # 固定物理行数。
+            "sync_interval": self.config.async_training.trigger_parameter_sync_step,  # 参数版本计数单位。
+        }  # 不保存模型或业务数据副本之外的配置。
 
-        # save dataloader
-        local_mkdir_safe(local_global_step_folder)
-        dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
-        async with self.dataloader_lock:
-            dataloader_state_dict = self.train_dataloader.state_dict()
-        torch.save(dataloader_state_dict, dataloader_local_path)
-        print(f"[FullyAsyncRollouter] Saved dataloader checkpoint to {dataloader_local_path}")
+    async def save_checkpoint(self, local_global_step_folder: str):  # Trainer 在批次边界等待本次保存。
+        async with self.lock:  # 与最终派发检查使用相同调度锁。
+            self.checkpointing = True  # 禁止新候选开始生成。
+            self.checkpoint_ready.clear()  # feed 与 processor 在锁外等待此事件。
+        try:  # 保存失败也必须解除本地屏障并向上报告。
+            results = await asyncio.gather(*tuple(self.active_tasks), return_exceptions=True)  # 不持锁排空发布任务。
+            for result in results:  # 不能把生成失败记录成成功 checkpoint。
+                if isinstance(result, BaseException):  # 取消同样不代表完成交接。
+                    raise result  # 保留原始故障。
+            failure = getattr(self, "generation_error", None)  # 主协程清理任务引用后仍保留原始故障。
+            if failure is not None:  # 失败生成不能作为可恢复成功状态保存。
+                raise failure  # 原样报告，不将失败候选重分类为尚未派发。
+            for name in ("feed_task", "processor_task"):  # active 集合可能已被 processor 回收。
+                task = getattr(self, name, None)  # 尚未启动生产时允许没有生命周期任务。
+                if task is None or not task.done():  # 运行中 producer 已由 checkpoint gate 阻止新派发。
+                    continue  # 不持有锁等待仍运行的输入供给。
+                if task.cancelled():  # 取消只有明确的目标完成路径属于正常结束。
+                    if name == "feed_task" and self._target_reached():  # processor 为停止预取取消 feed。
+                        continue  # 已达到目标，保存剩余队列仍然有效。
+                    raise asyncio.CancelledError(f"Cannot checkpoint cancelled {name}")  # 其他取消应中止保存。
+                if task.exception() is not None:  # 即使失败组不在 active 中也不能遗忘。
+                    raise task.exception()  # 保留 producer 原始异常。
+            async with self.dataloader_lock:  # 数据读取与候选登记在同一边界内。
+                async with self.accounting_lock:  # 排空后阻止发布和同步改写保存状态。
+                    if self.accounting_failed:  # 远端交接不确定无法创建可信快照。
+                        raise RuntimeError("Cannot checkpoint an uncertain queue handoff")  # 失败而非静默猜测。
+                    queue_state = await self.message_queue_client.snapshot_state()  # Trainer 此时不消费队列。
+                    counters = {  # 保存真实数值，不再由参数版本推算候选数。
+                        name: getattr(self, name)  # 所有字段由构造器初始化。
+                        for name in (  # 保留完整周期和观测统计。
+                            "candidate_count",
+                            "accepted_groups",
+                            "global_steps",
+                            "filtered_groups",
+                            "invalid_groups",
+                            "trajectory_attempts",
+                            "failed_trajectory_attempts",
+                            "processed_sample_count",
+                            "total_generated_samples",
+                            "dropped_stale_samples",
+                            "current_epoch",
+                            "feed_finished",
+                            "_completed_steps",
+                            "_step_generated_samples",
+                        )  # 未派发候选也已消耗 feed 预算。
+                    }  # 在同一快照内写入。
+                    state = {  # 一个文件绑定游标、候选、已完成输出和累计预算。
+                        "schema_version": 1,  # 旧 dataloader-only 文件不能伪装成此格式。
+                        "checkpoint_version": int(
+                            os.path.basename(local_global_step_folder).split("global_step_")[-1]
+                        ),  # 绑定权重目录版本。
+                        "budget_signature": self._checkpoint_budget_signature(),  # 校验恢复配置一致性。
+                        "dataloader": self.train_dataloader.state_dict(),  # 对应下面全部未消费输入。
+                        "counters": counters,  # 独立于参数同步版本。
+                        "candidates": list(self.candidate_inputs.values()),  # 包含 pending 和 processor-held 候选。
+                        "queue": queue_state,  # 已完成输出不再生成一次。
+                    }  # 当前 active 已排空，不需要序列化协程。
+                    os.makedirs(local_global_step_folder, exist_ok=True)  # 使用既有本地 checkpoint 目录。
+                    path = os.path.join(local_global_step_folder, "data.pt")  # 保持公开文件位置。
+                    torch.save(state, path + ".tmp")  # 先写完整临时文件，不破坏旧的成功快照。
+                    os.replace(path + ".tmp", path)  # 同一目录原子替换，避免游标与预算错配。
+        finally:  # 正常保存或失败均解除本地等待。
+            self.checkpointing = False  # Trainer 会决定是否继续或退出。
+            self.checkpoint_ready.set()  # 唤醒 feed 与 processor。
+            self._resume_event.set()  # 让窗口等待者重新检查实际条件。
 
-    def load_checkpoint(self):
-        """Load checkpoint including dataloader state based on resume mode"""
-
-        if self.config.trainer.resume_mode == "disable":
-            print("[FullyAsyncRollouter] Resume mode is disabled, starting from scratch")
-            return 0
-
-        # Determine checkpoint folder path
-        if self.config.trainer.default_hdfs_dir is not None:
-            raise NotImplementedError("[FullyAsyncRollouter] Load from hdfs is not implemented yet")
-        else:
-            checkpoint_folder = self.config.trainer.default_local_dir
-            if not os.path.isabs(checkpoint_folder):
-                working_dir = os.getcwd()
-                checkpoint_folder = os.path.join(working_dir, checkpoint_folder)
-
-            global_step_folder = find_latest_ckpt_path(checkpoint_folder)
-
-        # Find and validate global_step_folder based on resume mode
-        if self.config.trainer.resume_mode == "auto":
-            if global_step_folder is None:
-                print("[FullyAsyncRollouter] Training from scratch (no checkpoint found)")
-                return 0
-        elif self.config.trainer.resume_mode == "resume_path":
-            assert isinstance(self.config.trainer.resume_from_path, str), (
-                "[FullyAsyncRollouter] resume_from_path must be str type"
+    async def load_checkpoint(self):  # 启动 fit 前先恢复远端队列，再开始候选供给。
+        if self.config.trainer.resume_mode == "disable":  # 用户明确从头训练。
+            return 0  # 不读取旧状态。
+        if self.config.trainer.default_hdfs_dir is not None:  # 保持既有本地恢复边界。
+            raise NotImplementedError("load from hdfs is not implemented yet")  # 不声称支持远程原子快照。
+        folder = self.config.trainer.default_local_dir  # 自动恢复搜索目录。
+        if self.config.trainer.resume_mode == "auto":  # 使用框架既有已提交 checkpoint 查找。
+            folder = find_latest_ckpt_path(os.path.abspath(folder))  # 相对目录按当前工作目录解释。
+            if folder is None:  # 没有检查点时正常从头运行。
+                return 0  # 不伪造历史计数。
+        elif self.config.trainer.resume_mode == "resume_path":  # 明确路径优先于默认目录。
+            folder = self.config.trainer.resume_from_path  # 由用户选择恢复点。
+            if not isinstance(folder, str) or "global_step_" not in folder:  # 路径仍需提供参数版本。
+                raise ValueError("resume_from_path must specify global_step_")  # 清楚报告配置错误。
+        else:  # 未识别模式不能默认为自动恢复。
+            raise ValueError(f"Unknown resume_mode: {self.config.trainer.resume_mode}")  # 保留明确配置契约。
+        folder = os.path.abspath(folder)  # 以下读取统一使用绝对目录。
+        path = os.path.join(folder, "data.pt")  # 游标和预算使用同一份文件。
+        strict = self._uses_group_accounting() or self.target_prompt_groups is not None  # 可选过滤不能猜候选预算。
+        if not os.path.exists(path):  # 明确路径缺少恢复证据。
+            if strict:  # 过滤后无法从参数版本反推采样数。
+                raise ValueError("Missing rollout checkpoint state")  # 不悄悄从头读取。
+            print(f"[FullyAsyncRollouter] No dataloader checkpoint at {path}")  # 默认旧路径保持提示行为。
+            return 0  # 原生模式可从头读取数据。
+        state = torch.load(path, weights_only=False)  # 仅加载用户指定的可信本地 checkpoint。
+        if "schema_version" not in state:  # 兼容旧版 dataloader-only 文件。
+            if strict:  # 必须明确拒绝丢失候选计数的旧文件。
+                raise ValueError("Cannot resume filtering/target mode from legacy rollout checkpoint")  # 不伪恢复。
+            version = int(folder.split("global_step_")[-1])  # 原生旧格式保留历史估算。
+            self.global_steps = (
+                version * self.required_samples * self.config.async_training.trigger_parameter_sync_step + 1
             )
-            assert "global_step_" in self.config.trainer.resume_from_path, (
-                "[FullyAsyncRollouter] resume_from_path must specify the global_steps"
-            )
-            global_step_folder = self.config.trainer.resume_from_path
-            if not os.path.isabs(global_step_folder):
-                working_dir = os.getcwd()
-                global_step_folder = os.path.join(working_dir, global_step_folder)
-        else:
-            raise ValueError(f"[FullyAsyncRollouter] Unknown resume_mode: {self.config.trainer.resume_mode}")
-
-        print(f"[FullyAsyncRollouter] Loading checkpoint from: {global_step_folder}")
-
-        # Extract and set global step
-        trainer_global_steps = int(global_step_folder.split("global_step_")[-1])
-        self.global_steps = (
-            trainer_global_steps * self.required_samples * self.config.async_training.trigger_parameter_sync_step + 1
-        )
-        print(f"[FullyAsyncRollouter] Setting global_steps to {self.global_steps}")
-
-        # Load dataloader state
-        dataloader_local_path = os.path.join(global_step_folder, "data.pt")
-        if os.path.exists(dataloader_local_path):
-            dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
-            self.train_dataloader.load_state_dict(dataloader_state_dict)
-            print(f"[FullyAsyncRollouter] Loaded dataloader state from {dataloader_local_path}")
-        else:
-            print(
-                f"[FullyAsyncRollouter] Warning: No dataloader state found at {dataloader_local_path}, "
-                f"will start from scratch"
-            )
+            self.candidate_count = self.global_steps - 1  # 仅旧原生路径允许该估算。
+            self.train_dataloader.load_state_dict(state)  # 继续使用旧数据游标。
+            return version  # 不把旧文件标为精确恢复。
+        checkpoint_version = int(os.path.basename(folder).split("global_step_")[-1])  # 目录声明的权重版本。
+        if state["checkpoint_version"] != checkpoint_version:  # 同预算的不同版本也不能混用数据状态。
+            raise ValueError("Rollout checkpoint version does not match weight directory")  # 在队列恢复前拒绝拼接。
+        if (
+            state["schema_version"] != 1 or state["budget_signature"] != self._checkpoint_budget_signature()
+        ):  # 防止单位变化。
+            raise ValueError("Incompatible rollout checkpoint budget or schema")  # 不改写用户配置。
+        counter_names = (  # 在远端恢复前检查全部必需字段，避免半恢复。
+            "candidate_count",
+            "accepted_groups",
+            "global_steps",
+            "filtered_groups",
+            "invalid_groups",
+            "trajectory_attempts",
+            "failed_trajectory_attempts",
+            "processed_sample_count",
+            "total_generated_samples",
+            "dropped_stale_samples",
+            "current_epoch",
+            "feed_finished",
+            "_completed_steps",
+            "_step_generated_samples",
+        )  # 保存与恢复采用同一字段契约。
+        counters = {name: state["counters"][name] for name in counter_names}  # 缺失不能被默认零掩盖。
+        candidates = state["candidates"]  # 尚未派发输入保留原 ID。
+        candidate_inputs = {candidate.sample_id: candidate for candidate in candidates}  # 提前检查候选结构。
+        dataloader_state = state["dataloader"]  # 提前检查必需游标字段。
+        await self.message_queue_client.restore_state(state["queue"])  # 完整队列恢复成功后再开始本地恢复。
+        self.train_dataloader.load_state_dict(dataloader_state)  # 不重复读取已经登记的候选。
+        for name, value in counters.items():  # 恢复真实累计数及 epoch/EOF 状态。
+            setattr(self, name, value)  # 不允许 checkpoint 注入任意对象字段。
+        self.restored_candidates = list(candidates)  # feed 优先回放这些输入，不再次增加预算。
+        self.candidate_inputs = candidate_inputs  # 保持下一次快照可见。
+        self.pending_group_ids.clear()  # 保存前已排空所有在途生成，恢复候选还未占位。
+        self.window_used = sum(sample is not None for sample in state["queue"]["samples"])  # 仅真实排队组占窗口。
+        self.staleness_samples = self.window_used  # 原生路径使用同样的恢复初值。
+        self.accounting_failed = False  # 只有完整确定快照才允许恢复。
+        return int(folder.split("global_step_")[-1])  # 参数版本仍由 Trainer 权重 checkpoint 决定。
 
     def _validate_config(self):
         # Validate asynchronous training configuration
@@ -845,7 +966,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         """
         Create a continuous data iterator across epoch
         """
-        for epoch in range(self.config.trainer.total_epochs):
+        for epoch in range(self.current_epoch, self.config.trainer.total_epochs):  # 从持久化 epoch 继续。
             iterator = iter(self.train_dataloader)
             for batch_dict in iterator:
                 yield epoch, batch_dict
@@ -890,38 +1011,40 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         )
 
     # Add samples to the pending_queue
-    async def _feed_samples(self):
-        continuous_iterator = self._create_continuous_iterator()
+    async def _feed_samples(self):  # 候选登记、数据游标与恢复快照使用同一锁。
+        iterator = self._create_continuous_iterator()  # 此时仅创建迭代器，不提前读取数据。
+        for sample in self.restored_candidates:  # 已计费候选优先重新排队。
+            await self.pending_queue.put(sample)  # 不增加 candidate_count 或重新分配 ID。
+        self.restored_candidates = []  # 队列已接管恢复输入。
+        while not self.feed_finished and not self._target_reached():  # 达到目标停止读取新 prompt。
+            await self.checkpoint_ready.wait()  # 快照期间在锁外等待。
+            async with self.dataloader_lock:  # 数据游标和候选登记一起进入快照。
+                if self.checkpointing:  # 等待后状态可能改变，必须重新检查。
+                    continue  # 释放锁再等待快照完成。
+                if self.feed_finished or self._target_reached():  # 保存等待期间可能已经结束输入或满足目标。
+                    break  # 在推进数据游标与扣候选预算之前停止，不使用 await 前的旧判断。
+                if self.candidate_count >= self.total_rollout_steps:  # 候选总预算是硬上限。
+                    break  # 拒绝组不退还已花费的候选额度。
+                item = next(iterator, None)  # 没有 await，游标不会与登记发生异步交错。
+                if item is None:  # 数据集自然结束同样触发 EOF。
+                    break  # 不自动重复数据填满目标。
+                epoch, batch_dict = item  # 保存当前 epoch 和真实输入。
+                self.current_epoch = epoch  # 恢复继续使用同一 epoch。
+                sample = RolloutSample(  # 保留原输入准备与序列化类型。
+                    full_batch=prepare_single_generation_data(batch_dict, self.config),
+                    sample_id=f"sample_{epoch}_{self.candidate_count + 1}",
+                    epoch=epoch,
+                    rollout_status={},
+                )  # 单个候选对应一个 prompt 组。
+                self.candidate_count += 1  # 包括预取，登记一次只消耗一次预算。
+                self.global_steps = self.candidate_count + 1  # 明确表示下一个候选编号。
+                self.candidate_inputs[sample.sample_id] = sample  # 保留到拒绝或成功交接为止。
+            await self.pending_queue.put(sample)  # 有界队列等待不持有数据锁。
+        self.feed_finished = True  # 输入结束状态也进入 checkpoint。
+        await self.pending_queue.put(None)  # 正常消费所有已派发任务后发送训练 EOF。
 
-        for epoch, batch_dict in continuous_iterator:
-            # Similar to _prepare_generate_batch: Separate data
-            full_batch = prepare_single_generation_data(batch_dict, self.config)
-
-            sample_id = f"sample_{epoch}_{self.global_steps}"
-
-            rollout_sample = RolloutSample(
-                full_batch=full_batch,
-                sample_id=sample_id,
-                epoch=epoch,
-                rollout_status={},
-            )
-
-            await self.pending_queue.put(rollout_sample)
-
-            # Check if have reached the last step
-            if self.global_steps >= self.total_rollout_steps:
-                print(
-                    f"[FullyAsyncRollouter][Feed] "
-                    f"Maximum count has been reached, stop adding new samples: "
-                    f"{self.global_steps} >= {self.total_rollout_steps}"
-                )
-                break
-
-            self.global_steps += 1
-
-        # End signal
-        await self.pending_queue.put(None)
-        print(f"[FullyAsyncRollouter][Feed] Sample addition is complete, {self.global_steps} samples have been added")
+    def _target_reached(self):  # 只判断已经交接的合格组，不将占位行作为额外样本。
+        return self.target_prompt_groups is not None and self.accepted_groups >= self.target_prompt_groups
 
     def _record_active_count(self):
         """Append current (len(self.active_tasks), max_concurrent_samples) to the history used
@@ -934,12 +1057,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self._active_count_history.append((time.time(), len(self.active_tasks), max_concurrent))
 
     def _uses_group_accounting(self):  # 两种准入策略共享唯一组额度账本。
-        return self.pass_rate_range is not None or self.trajectory_validity.enabled  # 任一功能开启便启用账本。
+        return (
+            self.pass_rate_range is not None
+            or self.normalized_reward_range is not None  # 连续过滤拒绝也必须释放同一账本名额。
+            or self.trajectory_validity.enabled
+            or self.target_prompt_groups is not None
+        )  # 目标也需要原子占位。
 
     async def _reject_group(self, rollout_sample, invalid=False):  # 集中处理整组退出，避免两类过滤重复释放。
         async with self.accounting_lock:  # 与占位、交接和重算互斥。
             self.pending_group_ids.remove(rollout_sample.sample_id)  # 结束唯一业务占位。
             self.window_used -= 1  # 单条补采不走这里，整组退出才退一个名额。
+            self.candidate_inputs.pop(rollout_sample.sample_id, None)  # 已处理的候选不再参与恢复。
             if invalid:  # 区分系统故障不足组和奖励筛选。
                 self.invalid_groups += 1  # 不混入奖励过滤指标。
             else:  # 完整处理后的奖励拒绝。
@@ -958,7 +1087,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 async with self.accounting_lock:  # 防止检查与占位被重算或其他派发打断。
                     if self.accounting_failed:  # 交接不确定时不能继续产生新占位。
                         raise RuntimeError("Rollout queue handoff failed; dispatch stopped")  # 向调用方报告故障。
-                    if not self.paused and self.window_used < self.max_required_samples:  # 最终额度检查。
+                    if self._target_reached():  # 其他生成任务可能已经满足最后一个目标。
+                        return  # 当前未派发候选保持已计费，不再生成。
+                    target_room = (  # 预留尚未完成的目标位置，避免并发超额接纳。
+                        self.target_prompt_groups is None
+                        or self.accepted_groups + len(self.pending_group_ids) < self.target_prompt_groups
+                    )  # 拒绝后恢复目标位置，但不退候选预算。
+                    if (
+                        not self.checkpointing
+                        and target_room
+                        and not self.paused
+                        and self.window_used < self.max_required_samples
+                    ):  # 原子检查。
                         self.pending_group_ids.add(rollout_sample.sample_id)  # 当前候选组正式占位。
                         self.window_used += 1  # 在创建任务前预留一个名额。
                         safe_create_task(  # 只登记任务，不持锁等待生成完成。
@@ -976,6 +1116,21 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         Streaming worker coroutines, a sample is submitted for processing without waiting for batches
         """
         while True:
+            await self.checkpoint_ready.wait()  # 快照期间不读取或派发新候选。
+            if self._target_reached():  # 合格组目标已完成，不等待下一次参数同步释放窗口。
+                if self.feed_task is not None and not self.feed_task.done():  # feed 可能正在等待满的预取队列。
+                    self.feed_task.cancel()  # 取消输入供给，不取消已完成的生成结果。
+                    await asyncio.gather(self.feed_task, return_exceptions=True)  # 回收供给任务。
+                async with self.dataloader_lock:  # 目标清理与数据快照不能交错。
+                    async with self.accounting_lock:  # 与队列快照使用相同锁序。
+                        if self.checkpointing:  # 取消 feed 的 await 期间可能开始保存。
+                            continue  # 释放锁后回到顶部等待保存结束。
+                        while not self.pending_queue.empty():  # 清理不再需要的预取项及 EOF。
+                            self.pending_queue.get_nowait()  # 它们已经计入候选预算。
+                            self.pending_queue.task_done()  # 保持 join 语义。
+                        self.candidate_inputs.clear()  # 目标完成后没有需要恢复的未派发输入。
+                        self.feed_finished = True  # checkpoint 不应再次读取新数据。
+                break  # 主协程负责最终训练 EOF。
             if self.paused or await self._should_pause_generation():
                 print(
                     "[FullyAsyncRollouter][Processor] Received pause signal, waiting for remaining tasks to return..."
@@ -1060,13 +1215,50 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # Submit single sample processing
             if self.paused:
                 await self._resume_event.wait()
-            async with self.lock:
-                task = safe_create_task(
-                    self._process_single_sample_streaming(rollout_sample),
-                    name=rollout_sample.sample_id,
-                    task_set=self.active_tasks,
-                )
-                self._record_active_count()
+            while True:  # 原生模式同样在最终派发锁内复查 checkpoint 屏障。
+                await self.checkpoint_ready.wait()  # 不持锁等待保存结束。
+                async with self.lock:  # 与 save_checkpoint 设置屏障的操作互斥。
+                    if self.checkpointing:  # wait 返回后可能被保存协程抢先取得锁。
+                        continue  # 释放锁，再等待新一轮屏障。
+                    safe_create_task(  # 本次任务必须包含在随后 checkpoint 的 active 快照中。
+                        self._process_single_sample_streaming(rollout_sample),
+                        name=rollout_sample.sample_id,
+                        task_set=self.active_tasks,
+                    )  # 创建任务与锁内检查之间没有 await。
+                    self._record_active_count()  # 统计真实派发。
+                    break  # 当前候选只创建一次任务。
+
+    def _accepts_reward_group(self, outputs, expected_group_size):  # 两条生成路径共用判定，后续释放和交接保持原实现。
+        if (self.pass_rate_range is not None or self.normalized_reward_range is not None) and sum(
+            len(output) for output in outputs
+        ) != expected_group_size:  # 与调用方约定核对，不用结果自身长度自证正确。
+            raise ValueError("Reward filtering received an unexpected group size")  # 完整组不能静默变成不足组。
+        if self.pass_rate_range is not None and self.normalized_reward_threshold is None:  # 默认读取原生 acc。
+            accuracy = np.concatenate(
+                [np.atleast_1d(output.non_tensor_batch.get("acc")) for output in outputs]
+            )  # 缺失值交给原判定报错。
+            return accepts_pass_rate(accuracy, expected_group_size, *self.pass_rate_range)  # 分母仅含有效行。
+        if self.normalized_reward_range is not None or self.normalized_reward_threshold is not None:  # 共用奖励提取。
+            scores = []  # 收集每条有效轨迹的 token 奖励总和。
+            for output in outputs:  # 兼容单条返回列表和整组返回。
+                rewards = output.batch.get("rm_scores")  # 使用 rollout 奖励，尚未加入 Trainer KL。
+                if rewards is None or rewards.ndim != 2 or rewards.shape[0] != len(output):  # DataProto 边界校验。
+                    raise ValueError(
+                        "Range filtering requires two-dimensional rm_scores for every response"
+                    )  # 缺失不能默认零。
+                if rewards.is_complex() or rewards.dtype == torch.bool:  # 不允许把复数或布尔损失当连续奖励。
+                    raise ValueError("Range filtering requires real-valued rm_scores")  # 不静默丢弃虚部。
+                scores.append(
+                    rewards.detach().to(dtype=torch.float64).sum(dim=-1).cpu().numpy()
+                )  # 不覆盖原张量及其梯度。
+            values = np.concatenate(scores)  # 每条有效轨迹恰好一个累计分数。
+            if self.normalized_reward_threshold is not None:  # 只替换成功标签来源。
+                accuracy = normalized_success_labels(
+                    values, expected_group_size, self.normalized_reward_threshold
+                )  # 闭阈值。
+                return accepts_pass_rate(accuracy, expected_group_size, *self.pass_rate_range)  # 复用闭成功率区间。
+            return accepts_normalized_range(values, expected_group_size, self.normalized_reward_range)  # 组级布尔输出。
+        return True  # 两种策略均关闭时不要求 acc 或 rm_scores 字段。
 
     async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
         """Process a single sample streamingly"""
@@ -1096,22 +1288,17 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             self.failed_trajectory_attempts += group.failed_attempts  # 单独记录系统故障消耗。
             if not group.accepted:  # 有效比例不足或少于两条有效轨迹。
                 return await self._reject_group(rollout_sample, invalid=True)  # 整组退出只释放一次。
-            if self.pass_rate_range is not None:  # 奖励过滤只针对有效轨迹，发生在补齐之前。
-                accuracy = np.concatenate(
-                    [output.non_tensor_batch.get("acc") for output in group.outputs]
-                )  # 有效评分。
-                if not accepts_pass_rate(accuracy, len(group.outputs), *self.pass_rate_range):  # 分母为有效条数。
-                    return await self._reject_group(rollout_sample)  # 不为奖励失败重采同 prompt。
+            if not self._accepts_reward_group(
+                group.outputs, len(group.outputs)
+            ):  # 只判定真实有效轨迹，必须早于占位补齐。
+                return await self._reject_group(rollout_sample)  # 两种策略都只释放一次整组名额。
             ret = pack_valid_group(group.outputs, len(prompts), f"uid_{rollout_sample.sample_id}")  # 保持固定物理形状。
         else:  # 关闭有效性策略时保持原整组 RPC。
             ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)  # 原生成入口。
-            if self.pass_rate_range is not None:  # 原二值奖励过滤。
-                if not accepts_pass_rate(  # 保持原完整组校验。
-                    ret.non_tensor_batch.get("acc"),
-                    self.config.actor_rollout_ref.rollout.n,
-                    *self.pass_rate_range,  # 原分母。
-                ):  # 不满足区间则整组拒绝。
-                    return await self._reject_group(rollout_sample)  # 使用同一释放入口。
+            if not self._accepts_reward_group(
+                [ret], self.config.actor_rollout_ref.rollout.n
+            ):  # 完整组同样经过统一的组级判定入口。
+                return await self._reject_group(rollout_sample)  # 不为奖励拒绝重采同一 prompt。
             ret.non_tensor_batch["uid"] = np.array(  # 原路径重新写入组 UID。
                 [f"uid_{rollout_sample.sample_id}"] * len(ret),
                 dtype=object,  # 有效性路径已设置真实组与占位 UID。
@@ -1130,16 +1317,31 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                     self._resume_event.set()  # 让等待中的派发方有机会报告故障。
                     raise  # 原样传播异常，不假装交接成功。
                 self.pending_group_ids.remove(rollout_sample.sample_id)  # 确认后结束待交接状态，额度不变。
+                self.accepted_groups += 1  # 接纳一次只增加一个目标组。
+                self.candidate_inputs.pop(rollout_sample.sample_id, None)  # 已交接输入由训练队列负责持久化。
+                self._resume_event.set()  # 唤醒等待最后一个目标位置或目标结束的派发方。
         else:  # 禁用过滤时保留原队列调用。
             success = await self.message_queue_client.put_sample(  # 沿用原返回值及统计语义。
                 sample=ray.cloudpickle.dumps(rollout_sample),  # 使用原序列化数据。
             )  # 不接入可选账本。
+        if not self._uses_group_accounting():  # 原生模式也记录实际接纳数供恢复使用。
+            self.accepted_groups += 1  # 保留原生淘汰行为，不声称全部接纳均被训练。
+            self.candidate_inputs.pop(rollout_sample.sample_id, None)  # 由队列保存已完成结果。
         if success:
             self.total_generated_samples += 1
             self._step_generated_samples += 1
         else:
             self.dropped_stale_samples += 1
         self.processed_sample_count += 1
+
+    async def _send_eof(self):  # EOF 属于训练队列状态，不能越过快照屏障。
+        while True:  # 等待与取得锁之间可能出现新的保存。
+            await self.checkpoint_ready.wait()  # 在锁外等待。
+            async with self.accounting_lock:  # 保存读取队列时也持有此锁。
+                if self.checkpointing:  # 保存已开始，则先释放锁等待。
+                    continue  # 不在记账锁内等待 checkpoint 完成。
+                await self.message_queue_client.put_sample(sample=None)  # 仅正常完成发送控制信号。
+                return  # 队列对重复 EOF 去重。
 
     async def _streaming_generation_main(self):
         """The main entry method for stream processing"""
@@ -1163,10 +1365,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             )
 
             for task in done:
+                if task.cancelled() and self._target_reached():  # 达到目标时允许 processor 取消供给任务。
+                    continue  # 其余取消仍然向外传播。
                 if task.exception():
                     raise task.exception()
 
-            if self.feed_task not in done:
+            if self.feed_task not in done and not self._target_reached():  # 目标完成允许 processor 先结束。
                 raise RuntimeError("Processor task exited prematurely")
 
             print("[FullyAsyncRollouter] Sample feed completed")
@@ -1177,11 +1381,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             await self.pending_queue.join()
             print("[FullyAsyncRollouter] pending_queue joined")
-            await self.message_queue_client.put_sample(sample=None)  # 仅正常结束发送 EOF；故障由 fit 向上传播。
+            await self._send_eof()  # 结束信号与 checkpoint 的队列快照使用同一记账锁。
 
-        except Exception as e:
-            print(f"[FullyAsyncRollouter] Streaming process exception: {e}")
-            raise e
+        except BaseException as e:  # 取消也不能在清理后变成可保存的正常结束。
+            self.generation_error = e  # finally 会清除任务引用，持久字段保留失败证据。
+            print(f"[FullyAsyncRollouter] Streaming process exception: {e}")  # 保留原诊断位置。
+            raise  # 不改写异常类型或 traceback。
 
         finally:
             self.running = False  # 无论队列是否可用，都先阻止监控继续运行。
@@ -1308,6 +1513,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "count/total_generated_samples": self.total_generated_samples,
             "count/staleness_samples": self._window_occupancy(),  # 指标与调度读取相同的额度。
             "count/filtered_groups": self.filtered_groups,
+            "count/candidate_groups": self.candidate_count,  # 已登记候选消耗，包含预取。
+            "count/accepted_groups": self.accepted_groups,  # 入队组数，不等于实际训练组数。
             "count/invalid_groups": self.invalid_groups,  # 有效轨迹不足的退出组数。
             "count/trajectory_attempts": self.trajectory_attempts,  # 含同 prompt 补采消耗。
             "count/failed_trajectory_attempts": self.failed_trajectory_attempts,  # 已知系统故障次数。

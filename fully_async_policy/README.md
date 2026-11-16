@@ -626,16 +626,18 @@ training with interrupted and resumed rollouts.
 
 ### Prototype scope and review status
 
-The first version covers binary success-rate group filtering and optional
-system-failure trajectory handling, including bounded failed-slot retries,
-partial-group admission, fixed-shape padding and window accounting. A normalized
-reward-range selector is outside this version and is not implemented.
+The prototype covers two mutually exclusive group selectors: binary success rate
+and normalized continuous reward range. Optional system-failure handling includes
+bounded failed-slot retries, partial-group admission, fixed-shape padding and
+window accounting. These implementations remain under author audit.
 
 This branch is an audit checkpoint, not a claim of completed distributed
 integration. Offline evidence is recorded in
 [the replay report](../docs/validation/2026-11-16-trajectory-replay/README.md).
 Line-by-line teaching comments remain until the author completes the audit.
 Real container/Ray/FSDP integration and timing measurements are still pending.
+The training-cycle changes and their offline boundaries are recorded in
+[the cycle validation report](../docs/validation/2026-11-16-training-cycle/README.md).
 
 ### Optional prompt-group pass-rate filter
 
@@ -650,6 +652,64 @@ The rollout budget still counts candidate groups. Rejected groups release
 their staleness reservation and increment `count/filtered_groups`.
 Training can therefore run fewer updates, and the trainer discards a final
 incomplete batch when it receives the end signal.
+
+### Optional reward-derived success labels
+
+The pass-rate filter normally reads binary `acc` metadata. To define business success using continuous rewards, configure a reward threshold as its input source:
+
+```yaml
+async_training:
+  pass_rate_range: [0.2, 0.8]
+  normalized_reward_threshold:
+    lower_bound: 0.0
+    upper_bound: 1.0
+    threshold: 0.7
+  normalized_reward_range: null
+```
+
+Each valid trajectory's token-level `rm_scores` are summed before Trainer KL. Known reward bounds normalize that sum. A normalized score **greater than or equal to** the configured threshold produces a temporary success label; the existing inclusive pass-rate interval decides group admission. The normalized comparison uses absolute tolerance `1e-7`, so values below the threshold by at most that tolerance also count as success. Original training rewards remain unchanged. Failed trajectories and padding do not enter the success-rate denominator.
+
+`normalized_reward_threshold` defaults to `null` and requires `pass_rate_range`. Its bounds and threshold must be supplied explicitly. It cannot be combined with the normalized range filter. Missing, malformed, nonfinite or out-of-range rewards raise an error instead of becoming unsuccessful labels. Checkpoint signatures bind the threshold as well as normalization bounds.
+
+This selector prioritizes groups containing both business successes and failures; it is not equivalent to filtering on reward spread. Its effect on training quality and Trainer waiting time has not been measured.
+
+### Optional normalized reward-range filter
+
+Keep `async_training.pass_rate_range=null` and set:
+
+```yaml
+async_training:
+  normalized_reward_range:
+    lower_bound: 0.0
+    upper_bound: 1.0
+    min_range: 0.2
+```
+
+The two selectors are mutually exclusive and default to disabled. For the range
+selector, each trajectory's score is the sum of its rollout `rm_scores` over the
+token dimension, before Trainer-side KL processing. Bounds must describe this
+cumulative score and be fixed across groups. The filter computes
+`(max(score) - min(score)) / (upper_bound - lower_bound)` and admits a group at or
+above `min_range` (default 0.2). It does not threshold each trajectory into 0/1,
+normalize by each group's own extrema, or overwrite the rewards used for training.
+
+A fixed absolute tolerance of `1e-7` in normalized space applies to both the
+threshold and the configured bounds. A spread up to this tolerance below the
+threshold is admitted; a score outside the bounds by more than this tolerance
+raises an error. Values within boundary tolerance are not clipped. Missing,
+nonfinite, malformed or non-real rewards raise errors rather than counting as
+rejected groups. Thresholds must be finite and within [0,1], and bounds must have
+a positive finite span. Intermediate sums and range calculations use float64.
+
+With trajectory validity enabled, only successful outputs enter the selector,
+**before padding**. A four-valid-response group with rewards 0.80–0.83 is rejected
+under [0,1] bounds; padding zeros cannot inflate its range to 0.83. A rejected group
+uses the same reservation release and new-prompt scheduling as binary filtering.
+Without validity enabled, the worker must return the configured full group size;
+a shortened successful RPC response is an interface error, not an admitted
+partial group. Checkpoint signatures bind the selected filter and range settings.
+These are selection heuristics; reward range alone does not establish training
+benefit. See the [selector validation report](../docs/validation/2026-11-16-normalized-filter/README.md).
 
 ### Optional system-failure trajectory handling (prototype)
 
@@ -725,3 +785,67 @@ The validity loss adapter suppresses the `rollout_corr/` diagnostic family,
 including sequence PPL, because upstream aggregation can include padding rows.
 It preserves the upstream main loss and other loss metrics. These diagnostics
 are unavailable while this feature is enabled; they are not corrected metrics.
+
+### Training targets, candidate limits and resume
+
+`async_training.target_prompt_groups` defaults to null: the existing finite
+candidate budget remains the stopping bound. Set a positive integer to request
+that many admitted prompt groups. It must be divisible by
+`actor.ppo_mini_batch_size * async_training.require_batches`; a partially valid
+admitted group still counts as one group, and padding rows are not valid
+trajectories. `rollout.total_rollout_steps` remains a hard candidate limit,
+also bounded by dataset length and `trainer.total_epochs`.
+
+For example, with ten groups per Trainer batch, `target_prompt_groups=100` and
+`rollout.total_rollout_steps=200` request ten successful Trainer updates while
+allowing at most 200 registered candidate prompts. If only 80 groups pass,
+training ends after eight updates and reports a shortfall of 20 groups. Same-prompt
+failed-slot retries remain bounded separately by `trajectory_validity.max_retries`.
+A candidate is charged when its input is registered by the feeder, including
+prefetch; reaching the target can leave registered inputs that never generate.
+Rejected groups release window capacity, not spent candidate budget.
+
+The dispatcher reserves remaining target positions for in-flight groups, so
+concurrent completions cannot exceed the target. The target-mode queue rejects
+overflow instead of silently evicting an admitted group. EOF is a control marker
+and never evicts a real group. Trainer reports actual completed batches, trained
+prompt groups, valid trajectories, target shortfall and the stop reason. A
+source-exhausted result does not mean that the requested training target was met.
+
+Optimizer schedules receive a budget in Trainer-update units **before worker
+initialization**: target/groups-per-batch, or the unfiltered candidate upper bound
+when no target is configured. Parameter synchronization and its progress display
+use separate cycle counts. Resource exhaustion can stop a schedule before its
+configured horizon; this does not dynamically compress the learning-rate curve.
+The current FullyAsync update-accounting contract requires `trainer.critic_warmup <= 1`
+(the first update is step 1). Values that would skip Actor updates are rejected
+before loading models or creating workers, including when constructing Trainer directly.
+This version does not implement separate critic-only warmup budgets.
+An incomplete final synchronization cycle receives its own parameter version and
+is synchronized and saved when checkpoint saving is enabled (`trainer.save_freq>0`).
+
+Checkpoint scheduling only saves completed synchronization cycles. ESI requests
+received mid-cycle are retained until the next successful synchronization, even
+if the ESI signal disappears. This can delay saving by the remaining update steps
+in that cycle; it does not guarantee completion before an external expiration.
+New-format checkpoints containing a partial cycle are rejected on restore because
+the old-policy CPU snapshot is not persisted.
+
+New checkpoints store exact Trainer progress in `trainer_progress.json` and a
+single atomic rollout `data.pt` containing the dataloader state, real counters,
+pending candidate inputs and completed queue payloads. At a Trainer batch boundary,
+rollout checkpointing blocks new feed/dispatch, waits for already dispatched tasks
+without holding their publication lock, then snapshots cursor and queue together.
+This can pause rollout during checkpoint creation and has no new wall-clock timeout.
+It is not a promise of zero checkpoint overhead or resilience to a model call that
+never returns. Failed generation or uncertain queue handoff prevents a valid save.
+
+Restore reuses queued results and pending candidate IDs without charging them
+again. It checks budget, batch size, synchronization interval, filtering/validity
+configuration and checkpoint version. Filtering or target mode rejects legacy
+checkpoints that lack real progress; the native legacy path retains its old
+approximate recovery. Recovery tests use real local file writes and queue methods,
+but substitute the dataloader/Ray/model boundary. Real StatefulDataLoader epoch
+transitions, distributed serialization, GPU restore and cross-service failures
+still require integration validation. Do not infer exact distributed recovery
+from these offline checks.

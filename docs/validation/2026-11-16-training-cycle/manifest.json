@@ -1,0 +1,28 @@
+{
+  "kind": "offline_simulation",
+  "recipe_base_head": "528c306fe7163bebdfb397bbdeb3a6c7ccac5390",
+  "upstream_commit": "1876b06d0a3e4e71e06230be10af14492ca8a75b",
+  "python": "3.13.15",
+  "torch": "2.7.1",
+  "numpy": "2.5.4",
+  "tests": {
+    "passed": 161,
+    "failed": 0,
+    "skipped": 0
+  },
+  "source_sha256": {
+    "fully_async_policy/config/fully_async_ppo_megatron_trainer.yaml": "92f4e31a3129de062131d950c16dd4f9ec7885cbd7d9fc2f36db24435648364f",
+    "fully_async_policy/config/fully_async_ppo_trainer.yaml": "5e87e1ba77fac9d7e040133741e32014e64c3f921fbef425516110ae1504c587",
+    "fully_async_policy/fully_async_main.py": "fb4bc897847c1ebb0877d79906ea682e4d070b684078ac4e257827bb647bc94c",
+    "fully_async_policy/fully_async_rollouter.py": "97d1a21c67fe533d71f8f2d30b0db568a6d9f3058f7e90b4e1ace84f1a0d9cfb",
+    "fully_async_policy/fully_async_trainer.py": "526ed9afa0e964961b80bbff2df9ebd3530891a05da58032b50a93e61bb4c2ef",
+    "fully_async_policy/message_queue.py": "9e7ce1c37d12ec9a455566aca5c699e16e698ee226304d5d96fcd35a48b4ebe0",
+    "fully_async_policy/training_budget.py": "0357d354a257c3eea0e12231ba2a7d2de231c33571a06d54088e61384400cb0b",
+    "fully_async_policy/unittest/test_fit_lifecycle.py": "e4a1a93d216015abc2d4d837692f5681a2d1d88a809ac5b017d550e9eda32ebc",
+    "fully_async_policy/unittest/test_rollout_checkpoint.py": "08247a7a4ef5cf08cbdb29c7dae0036c0af566cf5a696d772b39c6725369c48c",
+    "fully_async_policy/unittest/test_training_budget.py": "74193a0428b5f789743a34ef30c73175ffa1fb81da4a7d648d506f26b93dc763",
+    "fully_async_policy/unittest/test_training_initialization.py": "b5dfad0bc93fee5de579834ade9f8d2f818a55ee5f48c73cfaef475d202c473c",
+    "fully_async_policy/unittest/test_training_progress.py": "9daf679b34c6739815d7ceacedc1ed9a1bb821dae18e7be8232e9bf74a5dc4cf",
+    "fully_async_policy/unittest/test_window_accounting.py": "995d06da8c1437770ebf2d26d9db78842ca156568e061cef24b786f06a21cc70"
+  }
+}

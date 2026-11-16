@@ -115,6 +115,7 @@ def test_main_checks_model_before_creating_workers(monkeypatch):  # 不能只写
     from fully_async_policy.trajectory_validity import validate_model_compatibility  # 实际模型校验。
 
     config = supported_config()  # 支持的原配置。
+    config.trainer = Config(critic_warmup=0)  # 主入口先校验真实Actor更新计数所需的标准训练配置。
     config.async_training.trajectory_validity = Config(enabled=True)  # 激活主入口的新分支。
     path = Path(__file__).parents[1] / "fully_async_main.py"  # 主入口源码。
     cls = next(

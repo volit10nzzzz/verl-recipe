@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json  # 持久化真实训练计数，不能由参数版本反推。
 import logging
 import os
 import time
@@ -79,6 +80,9 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
         self.config = config
+        if config.trainer.get("critic_warmup", 0) > 1:  # 直接创建Trainer也必须满足真实Actor更新契约。
+            raise ValueError("FullyAsync update accounting requires critic_warmup <= 1")  # 不把纯消费当训练完成。
+        self.checkpoint_requested = False  # 将周期中途ESI请求保留到下次同步完成。
         self.trajectory_validity = TrajectoryValidityConfig(  # 独立读取有效性开关。
             **(config.async_training.get("trajectory_validity") or {})  # 缺省保持原行为。
         )  # 配置在初始化时校验。
@@ -120,7 +124,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         self.use_prefix_grouper = self.config.actor_rollout_ref.actor.get("use_prefix_grouper", False)
 
         # ==================== SeparateRayPPOTrainer config ====================
-        self.global_steps = 0
+        self.global_steps = 1  # 表示下一次将执行的训练步，恢复和 fit 不再重复加一。
+        self.completed_train_steps = 0  # 仅统计 Actor 成功更新的 Trainer 批次。
+        self.trained_valid_trajectories = 0  # 累计真实参与更新的轨迹数，排除固定形状占位行。
+        self.trained_prompt_groups = 0  # 实际参与更新的 prompt 组数，不包含被拒绝的候选。
         self.epoch = 0
         self._init_dump_executor()
         self.validation_generations_logger = None
@@ -366,20 +373,12 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         if self.dynamic_schedule_enabled:
             await self._setup_dynamic_resource_controller()
 
-    def set_total_train_steps(self, total_training_steps):
-        self.total_train_steps = total_training_steps
-
-        try:
-            OmegaConf.set_struct(self.config, True)
-            with open_dict(self.config):
-                if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
-                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
-                if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = total_training_steps
-        except Exception as e:
-            print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
-
-        self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
+    def set_total_train_steps(self, total_training_steps):  # 总预算单位为 Trainer 更新步，不是参数版本。
+        self.total_train_steps = total_training_steps  # 记录候选上限或显式训练目标对应的更新步。
+        cycles = (
+            total_training_steps + self.trigger_parameter_sync_step - 1
+        ) // self.trigger_parameter_sync_step  # 尾部周期也占一次进度。
+        self.progress_bar = tqdm(total=cycles, initial=0, desc="Parameter sync cycles")  # 明确显示同步周期单位。
 
     def get_actor_wg(self):
         """Get actor worker group"""
@@ -545,7 +544,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
 
         self.max_steps_duration = 0
 
-        self.global_steps += 1
+        # global_steps 已由初始化或恢复设为下一步，fit 入口不额外推进。
 
         self.prev_step_profile = False
         self.curr_step_profile = False
@@ -553,20 +552,35 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
 
         # Use queue mode, no need for traditional dataloader iterator
         # Initialize to get the first batch of data
-        while True:
+        target = self.config.async_training.get("target_prompt_groups")  # 可选合格训练组目标。
+        while target is None or self.trained_prompt_groups < target:  # 已恢复到目标时不得再取一批。
             try:
                 await self.fit_step()
             except TrainingStopException:
                 print("[FullyAsyncTrainer] Training stopped by queue termination signal")
                 break
 
-        self.progress_bar.close()
-        if self.current_param_version % self.config.trainer.test_freq != 0 or self.local_trigger_step > 1:
-            rollout_reset_timing_raw = await self._fit_update_weights()
-            if rollout_reset_timing_raw is not None:
-                self._fit_log_aggregated_training_metrics(rollout_reset_timing_raw)
-            await self._fit_validate()
-        self._fit_save_checkpoint(force=True)
+        if self.local_trigger_step > 1:  # EOF 或训练目标可能落在不足一个同步周期的位置。
+            self.current_param_version += 1  # 尾部确有新权重，分配独立版本避免覆盖旧 checkpoint。
+            self.local_trigger_step = 1  # 将真实的部分周期关闭，允许现有权重同步方法执行。
+            rollout_reset_timing_raw = await self._fit_update_weights()  # 同步实际完成的更新，不补造训练步。
+            if rollout_reset_timing_raw is not None:  # 只在同步成功后归档周期指标。
+                self._fit_log_aggregated_training_metrics(rollout_reset_timing_raw)  # 保留上游指标入口。
+            self.progress_bar.update(1)  # 参数版本进度包含这个实际完成的部分周期。
+            await self._fit_validate()  # 继续遵守原验证频率，而不是额外强制评测。
+        self._fit_save_checkpoint(force=True)  # 新尾部版本不会被已保存版本判断跳过。
+        self.progress_bar.close()  # 尾部同步和保存结束后才关闭进度显示。
+        self.training_summary = {  # 同时报告目标与实际完成量，不能把预算耗尽写成达标。
+            "target_prompt_groups": target,  # None 表示沿用候选预算模式。
+            "trained_prompt_groups": self.trained_prompt_groups,  # 只含实际完成更新的组。
+            "trained_valid_trajectories": self.trained_valid_trajectories,  # 不含占位的实际累计训练量。
+            "completed_train_steps": self.completed_train_steps,  # 不等同于参数版本或 optimizer.step 次数。
+            "shortfall_prompt_groups": None if target is None else max(0, target - self.trained_prompt_groups),
+            "stop_reason": "source_exhausted"
+            if target is None or self.trained_prompt_groups < target
+            else "target_reached",
+        }  # 资源不足与正常达标使用不同结果。
+        print(f"[FullyAsyncTrainer] Training summary: {self.training_summary}")  # 输出精确结果供离线和真实运行核对。
 
     async def fit_step(self, batch_dict: dict = None):
         """
@@ -625,7 +639,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             batch = self._fit_compute_advantage(batch)
             batch = self._fit_update_critic(batch)
             batch = self._fit_update_actor(batch)
-            self._fit_update_local_step()
+            self._fit_update_local_step(batch)  # 使用成功更新的实际批次统计有效轨迹。
             rollout_reset_timing_raw = await self._fit_update_weights()
             self._fit_dump_data(batch)
             self._record_train_resource_utilization(allocated_time=time.time() - _allocated_start)
@@ -708,7 +722,13 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
         return old_log_prob, old_log_prob_mfu
 
-    def _fit_update_local_step(self):
+    def _fit_update_local_step(self, batch):  # 必须提供实际更新批次，不能凭组数猜有效轨迹数。
+        valid = batch.non_tensor_batch.get("trajectory_valid")  # 队列入口已验证有效性标记契约。
+        self.trained_valid_trajectories += (
+            int(np.count_nonzero(valid)) if valid is not None else len(batch)
+        )  # 无标记时所有行有效。
+        self.completed_train_steps += 1  # 调用点位于 Actor 更新成功之后、任何 checkpoint 之前。
+        self.trained_prompt_groups += self.required_samples  # 固定组批次中占位行不会增加 prompt 组数。
         time_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         print(
             f"[FullyAsyncTrainer] global_steps: {self.global_steps} "
@@ -906,31 +926,22 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         print(f"[FullyAsyncTrainer] _trainer_side_validate === END === (total: {total_time:.2f}s)")
 
     def _fit_save_checkpoint(self, force=False):
-        if self.current_param_version == self.last_ckpt_version:
-            return
-
-        timing_raw = self.timing_raw
-        # Check if the ESI (Elastic Server Instance)/training plan is close to expiration.
-        esi_close_to_expiration = should_save_ckpt_esi(
+        if self.config.trainer.save_freq <= 0:  # 关闭保存时不积累ESI请求。
+            return  # 保留原有显式关闭行为。
+        esi_requested = should_save_ckpt_esi(  # 必须在同版本早退前读取，初始周期也可能收到请求。
             max_steps_duration=self.max_steps_duration,
             redundant_time=self.config.trainer.esi_redundant_time,
-        )
-        # Check if the conditions for saving a checkpoint are met.
-        # The conditions include a mandatory condition (1) and
-        # one of the following optional conditions (2/3/4):
-        # 1. The save frequency is set to a positive value.
-        # 2. It's the last training step.
-        # 3. The current step number is a multiple of the save frequency.
-        # 4. The ESI(Elastic Server Instance)/training plan is close to expiration.
-        if self.config.trainer.save_freq > 0 and (
-            force or self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration
-        ):
-            if esi_close_to_expiration:
-                print("Force saving checkpoint: ESI instance expiration approaching.")
-            with marked_timer("save_checkpoint", timing_raw, color="green"):
-                # sleep replicas to avoid OOM during checkpoint saving
-                self._save_checkpoint()
-                self.last_ckpt_version = self.current_param_version
+        )  # 外部信号可能只出现一次。
+        self.checkpoint_requested = self.checkpoint_requested or force or esi_requested  # 锁存直到成功保存。
+        if self.local_trigger_step != 1:  # 中途权重未同步，旧策略CPU快照也没有持久化。
+            return  # 等待已有同步路径完成，不改变同步频率或策略版本语义。
+        if self.current_param_version == self.last_ckpt_version:  # 同一权重版本不重复写文件。
+            return  # 若有请求，留给下一个新版本。
+        if self.checkpoint_requested or self.current_param_version % self.config.trainer.save_freq == 0:
+            with marked_timer("save_checkpoint", self.timing_raw, color="green"):  # 保留现有计时入口。
+                self._save_checkpoint()  # 只有已关闭同步周期才进入持久化。
+                self.last_ckpt_version = self.current_param_version  # 保存失败不会提前标记成功。
+                self.checkpoint_requested = False  # 成功保存后才清除请求。
 
     def _fit_postprocess_step(self):
         self.global_steps += 1
@@ -1005,6 +1016,21 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                 max_ckpt_to_keep=max_critic_ckpt_to_keep,
             )
         ray.get(self.rollouter.save_checkpoint.remote(local_global_step_folder))
+        progress = {  # 保存成功更新计数，不依赖调用时 global_steps 是否已进入 postprocess。
+            "format_version": 1,  # 明确文件契约，拒绝未知布局。
+            "completed_train_steps": self.completed_train_steps,  # 完整周期及尾部的真实总和。
+            "trained_prompt_groups": self.trained_prompt_groups,  # 恢复后训练目标的累计消耗。
+            "trained_valid_trajectories": self.trained_valid_trajectories,  # 实际有效数量无法从固定形状推导。
+            "group_size": self.config.actor_rollout_ref.rollout.n,  # 恢复时组大小必须保持一致。
+            "current_param_version": self.current_param_version,  # 与文件夹中的权重版本核对。
+            "local_trigger_step": self.local_trigger_step,  # 保存当前同步周期位置。
+            "required_samples": self.required_samples,  # 更改批次大小不能静默改写旧计数。
+            "trigger_parameter_sync_step": self.trigger_parameter_sync_step,  # 明确恢复同步契约。
+        }  # 与真实权重和 Rollouter 状态处于同一个暂停消费的保存阶段。
+        progress_path = os.path.join(local_global_step_folder, "trainer_progress.json")  # 与权重放在一起。
+        with open(progress_path + ".tmp", "w") as progress_file:  # 先写临时文件避免半个 JSON 被读成有效状态。
+            json.dump(progress, progress_file)  # 不保存不可移植的运行中对象。
+        os.replace(progress_path + ".tmp", progress_path)  # 原子发布完整计数文件。
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(
             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
@@ -1043,7 +1069,59 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         print(f"[FullyAsyncTrainer] Load from checkpoint folder: {global_step_folder}")
         # set global step
         self.current_param_version = int(global_step_folder.split("global_step_")[-1])
-        self.global_steps = self.current_param_version * self.trigger_parameter_sync_step + 1
+        progress_path = os.path.join(global_step_folder, "trainer_progress.json")  # 新 checkpoint 保存真实更新数。
+        if os.path.exists(progress_path):  # 部分同步周期不能用参数版本反推步数。
+            with open(progress_path) as progress_file:  # 读取与当前权重相同目录的状态。
+                progress = json.load(progress_file)  # 损坏文件直接传播错误，不静默重新开始。
+            expected = {  # 恢复只接受当前版本与批次/同步配置一致的文件。
+                "format_version": 1,
+                "current_param_version": self.current_param_version,
+                "group_size": self.config.actor_rollout_ref.rollout.n,  # 核对占位前固定组大小。
+                "required_samples": self.required_samples,
+                "trigger_parameter_sync_step": self.trigger_parameter_sync_step,
+            }  # 不用新配置猜测旧训练量。
+            if any(progress.get(key) != value for key, value in expected.items()):  # 检查持久化边界的配置契约。
+                raise ValueError("Trainer progress does not match checkpoint or training configuration")  # 明确拒绝。
+            completed = progress.get("completed_train_steps")  # 完成步数不能缺失或由版本补猜。
+            groups = progress.get("trained_prompt_groups")  # 有效准入组的累计更新数。
+            valid_count = progress.get("trained_valid_trajectories")  # 真实有效量不能缺失。
+            local_step = progress.get("local_trigger_step")  # 已保存状态的同步位置。
+            if (  # JSON 是外部恢复输入，必须拒绝错误类型或互相矛盾的计数。
+                type(completed) is not int
+                or completed < 0  # bool 不能冒充计数。
+                or type(groups) is not int
+                or groups != completed * self.required_samples  # 固定组批次契约。
+                or type(valid_count) is not int  # bool、缺失值和浮点数都不能充当轨迹数。
+                or not groups
+                <= valid_count
+                <= groups * self.config.actor_rollout_ref.rollout.n  # 排除超出物理行数的计数。
+                or type(local_step) is not int
+                or not 1 <= local_step <= self.trigger_parameter_sync_step
+            ):  # 不接受缺失、负数或计数不一致的文件。
+                raise ValueError("Invalid Trainer progress counters")  # 防止静默多训练或少训练。
+            if local_step != 1:  # 历史半周期文件缺少可恢复的旧策略快照。
+                raise ValueError("Trainer checkpoint must be at a synchronization boundary")  # 在加载Worker前拒绝。
+            self.completed_train_steps = completed  # 精确恢复真实更新数。
+            self.trained_prompt_groups = groups  # 按原目标累计消费。
+            self.trained_valid_trajectories = valid_count  # 保留不足组的精确有效数量。
+            self.local_trigger_step = local_step  # 保持同步周期位置。
+        else:  # 旧 checkpoint 没有真实计数，只能在未启用新功能时兼容原估算。
+            options = self.config.async_training  # 统一读取会破坏旧反推假设的开关。
+            if (
+                options.get("pass_rate_range") is not None
+                or options.get("normalized_reward_range") is not None  # 连续过滤同样破坏旧候选反推假设。
+                or options.get("target_prompt_groups") is not None
+                or (options.get("trajectory_validity") or {}).get("enabled", False)
+            ):
+                raise ValueError("Filtered or target-based resume requires trainer_progress.json")  # 不捏造恢复进度。
+            self.completed_train_steps = self.current_param_version * self.trigger_parameter_sync_step  # 原版兼容路径。
+            self.trained_prompt_groups = self.completed_train_steps * self.required_samples  # 与旧版批次假设一致。
+            self.trained_valid_trajectories = (
+                self.trained_prompt_groups * self.config.actor_rollout_ref.rollout.n
+            )  # 原生旧模式每行有效。
+            self.local_trigger_step = 1  # 旧版仅能按完整同步周期恢复。
+        self.global_steps = self.completed_train_steps + 1  # 下一次训练编号，fit 入口不再加一。
+        self.progress_bar.update(self.current_param_version)  # 进度条恢复已完成同步周期，而非从零重新显示。
         self.last_ckpt_version = self.current_param_version
         print(
             f"[FullyAsyncTrainer] Setting global step to {self.global_steps}, "

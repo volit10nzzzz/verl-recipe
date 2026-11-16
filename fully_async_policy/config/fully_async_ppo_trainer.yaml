@@ -8,8 +8,13 @@ defaults:
 
 async_training:
 
+  target_prompt_groups: null  # 可选合格组目标；必须整除每次 Trainer 取批组数，候选预算仍为硬上限。
+
   # Inclusive pass-rate bounds, or null to disable. Requires binary rollout-side acc.
   pass_rate_range: null
+
+  normalized_reward_threshold: null  # 配合 pass_rate_range；显式指定 lower_bound、upper_bound、threshold，闭阈值。
+  normalized_reward_range: null  # 与 pass_rate_range 互斥；非空配置 lower_bound、upper_bound、min_range（默认0.2）。
 
   trajectory_validity:  # 与奖励过滤独立的系统故障轨迹准入。
     enabled: false  # 默认关闭，保留原整组生成。

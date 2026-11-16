@@ -1,0 +1,25 @@
+{
+  "base_head": "528c306fe7163bebdfb397bbdeb3a6c7ccac5390",
+  "upstream_pin": "1876b06d0a3e4e71e06230be10af14492ca8a75b",
+  "test_result": "227 passed; no skips",
+  "audit_status": "blocked: ESI partial-cycle resume and warmup counters",
+  "sha256": {
+    "fully_async_policy/README.md": "0a0e747dab62abd1654d57b47503fe672693cfeed834192a751db006a5d89906",
+    "fully_async_policy/config/fully_async_ppo_megatron_trainer.yaml": "7fe08d9a664ba480a7e79649b6384661e127f3dbf73fa99765e135898f780003",
+    "fully_async_policy/config/fully_async_ppo_trainer.yaml": "23de23a9c587182066b7ef2bb311b2c4b734b5f6dec21c3837232d6a1610a532",
+    "fully_async_policy/fully_async_main.py": "fb4bc897847c1ebb0877d79906ea682e4d070b684078ac4e257827bb647bc94c",
+    "fully_async_policy/fully_async_rollouter.py": "15a54b2b94e3852bc35f1dacff32e7f6cca4fc6d921abfff8d7850c6077e1836",
+    "fully_async_policy/fully_async_trainer.py": "d57867767c12f20e95f9bf0b56788edbddf6b2602d9df62701f18d0f6824d84d",
+    "fully_async_policy/group_filter.py": "c4d9e3bf94691767654ed9f006aae57f0c77c6a05225073889d97b9fa7546935",
+    "fully_async_policy/message_queue.py": "9e7ce1c37d12ec9a455566aca5c699e16e698ee226304d5d96fcd35a48b4ebe0",
+    "fully_async_policy/training_budget.py": "0357d354a257c3eea0e12231ba2a7d2de231c33571a06d54088e61384400cb0b",
+    "fully_async_policy/unittest/test_fit_lifecycle.py": "e4a1a93d216015abc2d4d837692f5681a2d1d88a809ac5b017d550e9eda32ebc",
+    "fully_async_policy/unittest/test_group_filter.py": "f7341f179c380aec0c3df7dc35371ba7fc7ca0efa1733a0691c29611b6f42ded",
+    "fully_async_policy/unittest/test_normalized_filter_flow.py": "04bd8bb555f469c8c575f6969e7126d3944ac359eb7cee1b68d58aa396fe1a6d",
+    "fully_async_policy/unittest/test_rollout_checkpoint.py": "0585932ae706290b698a2003e517a1569f73512bbcd1eacc71f0b21523a10ad0",
+    "fully_async_policy/unittest/test_training_budget.py": "a66803bc9aed925e37b38692ae5b79fea59c7a182e322f177378ea7c5b624773",
+    "fully_async_policy/unittest/test_training_initialization.py": "b5dfad0bc93fee5de579834ade9f8d2f818a55ee5f48c73cfaef475d202c473c",
+    "fully_async_policy/unittest/test_training_progress.py": "4dc3cff5b2dd81459d4c45ec760f076cca7dfa62a09e70c08541179d031f3b62",
+    "fully_async_policy/unittest/test_window_accounting.py": "5dcad05dabdd9cfdeb1fc00610994fe045b3f39d07cab8d0b484f0facee241a9"
+  }
+}

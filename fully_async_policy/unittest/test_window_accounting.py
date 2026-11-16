@@ -18,7 +18,11 @@ from types import SimpleNamespace  # 构造模型和配置的最小边界对象�
 import numpy as np  # 原型用它写入 UID 和判断评分。
 import pytest  # 参数化已手工推导的场景。
 
-from fully_async_policy.group_filter import accepts_pass_rate  # 执行真实奖励过滤。
+from fully_async_policy.group_filter import (  # 执行两种真实组判定。
+    accepts_normalized_range,
+    accepts_pass_rate,
+    normalized_success_labels,
+)
 from fully_async_policy.trajectory_validity import TrajectoryValidityConfig  # 默认关闭新策略。
 
 RECIPE_DIR = Path(__file__).resolve().parents[1]  # fully_async_policy 目录。
@@ -42,6 +46,8 @@ def load_class(filename, name, methods):  # 只隔离导入，不重写方法内
         "np": np,  # 提供真实 NumPy 数组。
         "deque": deque,  # UID 数组和队列容器使用真实实现。
         "logger": logging.getLogger(name),  # 保留原方法日志。
+        "normalized_success_labels": normalized_success_labels,  # 真业务标签转换。
+        "accepts_normalized_range": accepts_normalized_range,  # 不在替身中复写连续策略。
         "accepts_pass_rate": accepts_pass_rate,  # 过滤判断使用真实函数。
         "safe_create_task": safe_create_task,  # 本地任务注册由边界 helper 提供。
         "ray": SimpleNamespace(cloudpickle=pickle),  # 仅替换序列化接口。
@@ -144,6 +150,7 @@ async def setup_window():  # 构造用户已经确认的 4 已取走、2 排队�
         "fully_async_rollouter.py",  # 调度实现文件。
         "FullyAsyncRollouter",  # 目标类名。
         {  # 保留本次涉及的业务和统计方法。
+            "_accepts_reward_group",  # 两种策略的真实调用入口。
             "_process_single_sample_streaming",  # 生成、评分过滤与发布。
             "reset_staleness",  # 同步后重算窗口占用。
             "_processor_worker",  # 候选派发与名额预留。
@@ -154,10 +161,23 @@ async def setup_window():  # 构造用户已经确认的 4 已取走、2 排队�
             "_window_occupancy",  # 指标与调度读取同一个权威额度。
             "_dispatch_filtered_group",  # 最终派发时原子检查并占位。
             "_record_active_count",  # 记录任务数量变化。
+            "_target_reached",  # 真实目标检查。
+            "_feed_samples",  # 供给与候选预算。
+            "_streaming_generation_main",  # 目标完成与 EOF 生命周期。
+            "_send_eof",  # 控制信号与保存一致。
         },
     )  # 计数、过滤和派发都来自完整的生产方法。
     rollouter = rollouter_type()  # 跳过模型及 Ray 初始化，只设置本次路径需要的字段。
     rollouter.__dict__.update(  # 模拟已经完成生产初始化后的对象。
+        normalized_reward_threshold=None,  # 默认使用 acc。
+        normalized_reward_range=None,  # 原窗口测试保留二值策略。
+        target_prompt_groups=None,  # 原窗口用例不启用完整训练目标。
+        accepted_groups=6,  # 与初始六个已接纳组一致。
+        candidate_count=8,  # 六完成、两个在途候选。
+        candidate_inputs={},  # 旧场景输入由生成器管理。
+        checkpointing=False,  # 正常运行不在保存期间。
+        checkpoint_ready=asyncio.Event(),  # 后续设置为允许运行。
+        feed_task=None,  # 旧场景由测试直接供给。
         pass_rate_range=[0.2, 0.8],  # 开启二值区间过滤。
         trajectory_validity=TrajectoryValidityConfig(),  # 既有测试保持原二值过滤路径。
         invalid_groups=0,  # 新增有效性指标初值。
@@ -192,6 +212,7 @@ async def setup_window():  # 构造用户已经确认的 4 已取走、2 排队�
         _active_count_history=[],  # 历史统计。
         _compute_rollout_resource_utilization=lambda: 0.0,  # 资源利用率不参与名额判定。
     )  # 以上都是初始条件，测试过程中由生产方法改变计数。
+    rollouter.checkpoint_ready.set()  # 初始化真实恢复屏障。
     rollouter.message_queue_client = QueueClient(queue)  # 接上可延迟的本地队列客户端。
     generator = Generation()  # 替换模型输出。
     rollouter.async_rollout_manager = generator  # 正常生成入口保持相同接口。

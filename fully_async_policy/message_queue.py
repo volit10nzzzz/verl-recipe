@@ -34,7 +34,10 @@ class MessageQueue:
         if max_queue_size is None:
             raise ValueError(f"max_queue_size cannot be None, got: {max_queue_size}")
         self.max_queue_size = int(max_queue_size)
-        self.queue = deque(maxlen=self.max_queue_size)
+        self.queue = deque()  # 容量由 put_sample 显式管理，EOF 不占用真实组名额。
+        self.eof_enqueued = False  # 结束标记只允许发布一次。
+        settings = (config.get("async_training") or {}) if config is not None else {}  # 兼容原生无配置测试。
+        self.strict_capacity = settings.get("target_prompt_groups") is not None  # 目标模式不得悄悄淘汰合格组。
 
         self.val_queue = deque()
 
@@ -63,7 +66,16 @@ class MessageQueue:
             bool: Whether the sample was successfully put into the queue
         """
         async with self._lock:
-            # If queue is full, remove the oldest sample (rarely happens)
+            if sample is None:  # 控制消息必须排在全部真实组之后，不能挤出最后一组。
+                if not self.eof_enqueued:  # 保存恢复或重复结束不会重复插入 EOF。
+                    self.queue.append(None)  # 允许队列在尾部多容纳一个控制消息。
+                    self.eof_enqueued = True  # 消费后仍记住已经结束。
+                    self._consumer_condition.notify_all()  # 唤醒等待结束的消费者。
+                return True  # EOF 不计入真实组生产数量。
+            if self.eof_enqueued:  # 结束后追加数据会造成消费者丢失尾部数据。
+                raise RuntimeError("Cannot publish samples after EOF")  # 明确暴露错误顺序。
+            if self.strict_capacity and len(self.queue) >= self.max_queue_size:  # 不能达标后又静默丢组。
+                raise RuntimeError("Target queue capacity exceeded")  # 原队列保持不变。
             is_drop = False
             if len(self.queue) >= self.max_queue_size:
                 self.queue.popleft()
@@ -82,6 +94,34 @@ class MessageQueue:
                 return False
             return True
 
+    async def snapshot_state(self):  # Trainer 批次边界、Rollouter 排空后保存真实队列。
+        async with self._lock:  # 与入队和消费互斥。
+            return {  # 队列 payload 已序列化，保留字节及原采样版本。
+                "samples": list(self.queue),  # 保留顺序与 EOF。
+                "eof_enqueued": self.eof_enqueued,  # EOF 已消费时也不能重新发布数据。
+                "running": self.running,  # 保留关闭状态。
+                "total_produced": self.total_produced,  # 不从队列当前长度反推历史。
+                "total_consumed": self.total_consumed,  # 保留实际消费记录。
+                "dropped_samples": self.dropped_samples,  # 原生模式可能有历史淘汰。
+            }  # 调用者将其与候选预算放进同一 checkpoint。
+
+    async def restore_state(self, state):  # 在新 actor 启动生产和消费前恢复。
+        samples = state["samples"]  # 缺失必要字段不能当成空队列。
+        if sum(sample is not None for sample in samples) > self.max_queue_size:  # 配置缩小容量不可静默截断。
+            raise ValueError("Checkpoint queue exceeds configured capacity")  # 拒绝丢失样本的恢复。
+        if None in samples and (samples[-1] is not None or samples.count(None) != 1):  # EOF 只能是唯一尾部控制项。
+            raise ValueError("Invalid checkpoint EOF ordering")  # 防止提前停止消费。
+        async with self._lock:  # 恢复和任何意外并发访问互斥。
+            if self.queue or self.total_produced or self.total_consumed:  # 只允许向新队列恢复。
+                raise RuntimeError("Checkpoint restore requires an unused queue")  # 不覆盖已有工作。
+            self.queue.extend(samples)  # deque 无隐式截断。
+            self.eof_enqueued = state["eof_enqueued"]  # 即使 EOF 已消费仍保留结束语义。
+            self.running = state["running"]  # 恢复消费状态。
+            self.total_produced = state["total_produced"]  # 恢复累计真实组数。
+            self.total_consumed = state["total_consumed"]  # 恢复累计消费数。
+            self.dropped_samples = state["dropped_samples"]  # 恢复原生淘汰记录。
+            self._consumer_condition.notify_all()  # 若有等待者，让其重新检查状态。
+
     async def get_sample(self) -> Any | None:
         """
         Get a single sample from the queue, wait until one is available
@@ -90,16 +130,16 @@ class MessageQueue:
             Any: Single sample data or None if queue is closed
         """
         async with self._lock:
-            while len(self.queue) == 0 and self.running:
+            while len(self.queue) == 0 and self.running and not self.eof_enqueued:  # 已结束的空队列不能继续等待。
                 await self._consumer_condition.wait()
 
-            # If queue is closed and empty, return None
-            if not self.running and len(self.queue) == 0:
-                return None
+            if len(self.queue) == 0:  # 已关闭或 EOF 已消费，包括从这种状态恢复。
+                return None, 0  # 与 Trainer 的二元组解包契约一致。
 
             # Get one sample
             data = self.queue.popleft()
-            self.total_consumed += 1
+            if data is not None:  # EOF 是控制消息，不算训练组消费。
+                self.total_consumed += 1  # 只累计真实组。
             return data, len(self.queue)
 
     async def get_queue_size(self) -> int:
@@ -187,6 +227,14 @@ class MessageQueueClient:
         """Put batch into queue (async)"""
         future = self.queue_actor.put_sample.remote(sample)
         return await asyncio.wrap_future(future.future())
+
+    async def snapshot_state(self):  # 将真实队列快照带回 Rollouter 保存。
+        future = self.queue_actor.snapshot_state.remote()  # 沿用既有 Ray RPC 模式。
+        return await asyncio.wrap_future(future.future())  # 等待远端一致快照。
+
+    async def restore_state(self, state):  # 在 fit 启动前恢复队列。
+        future = self.queue_actor.restore_state.remote(state)  # 提交完整保存状态。
+        await asyncio.wrap_future(future.future())  # 错误必须传播，不能假装恢复成功。
 
     async def put_validate(self, data: Any) -> bool:
         future = self.queue_actor.put_validate.remote(data)

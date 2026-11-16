@@ -20,7 +20,7 @@ from pprint import pprint
 
 import hydra
 import ray
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict  # 在 Worker 初始化前设置优化器总更新步。
 from recipe.fully_async_policy.fully_async_rollouter import FullyAsyncRollouter
 from recipe.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
 from recipe.fully_async_policy.message_queue import MessageQueue, MessageQueueClient
@@ -56,6 +56,8 @@ class FullyAsyncTaskRunner:
         print(f"[ASYNC MAIN] TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
         pprint(OmegaConf.to_container(config, resolve=True))
         OmegaConf.resolve(config)
+        if config.trainer.get("critic_warmup", 0) > 1:  # 真实更新预算要求从第一步更新Actor。
+            raise ValueError("FullyAsync update accounting requires critic_warmup <= 1")  # 先于资源和模型加载拒绝。
 
         print("[ASYNC MAIN] Initializing model and tokenizer...")
         if (config.async_training.get("trajectory_validity") or {}).get("enabled", False):  # 默认关闭时保持原路径。
@@ -87,7 +89,19 @@ class FullyAsyncTaskRunner:
         self.components["role_worker_mapping"] = role_worker_mapping
         self.components["ray_worker_group_cls"] = ray_worker_group_cls
 
-        print("[ASYNC MAIN] Creating FullyAsyncTrainer first (needed for hybrid worker group injection)...")
+        self.components["rollouter"] = FullyAsyncRollouter.remote(  # 先只构造数据集和预算，不初始化模型 Worker。
+            config=config,
+            tokenizer=tokenizer,
+            processor=processor,
+            device_name=config.trainer.device,
+        )  # 混合 Worker 仍在 Trainer 创建后注入。
+        total_train_steps = ray.get(self.components["rollouter"].get_total_train_steps.remote())  # 单位为 fit_step。
+        self.components["total_train_steps"] = total_train_steps  # 初始化进度条与优化器使用同一预算。
+        with open_dict(config):  # Hydra 结构化配置允许写入已知优化器字段。
+            config.actor_rollout_ref.actor.optim.total_training_steps = total_train_steps  # 在序列化到 Worker 前设置。
+            if OmegaConf.select(config, "critic.optim") is not None:  # 仅配置存在的 Critic 优化器。
+                config.critic.optim.total_training_steps = total_train_steps  # 同样按 Trainer 更新步计算。
+        print("[ASYNC MAIN] Creating FullyAsyncTrainer with the resolved update budget...")  # 先解析预算再创建引擎。
         self._create_trainer(config)
 
         print("[ASYNC MAIN] Injecting trainer's worker group into rollouter for hybrid replicas...")
@@ -99,10 +113,7 @@ class FullyAsyncTaskRunner:
         print("[ASYNC MAIN] Setting up rollouter reference on trainer")
         ray.get(self.components["trainer"].set_rollouter.remote(self.components["rollouter"]))
 
-        # sync total_train_steps between rollouter and trainer
-        total_train_steps = ray.get(self.components["rollouter"].get_total_train_steps.remote())
-        print(f"total_train_steps {total_train_steps}")
-        ray.get(self.components["trainer"].set_total_train_steps.remote(total_train_steps))
+        # 总更新预算已在创建 Trainer Worker 前解析，不能事后只修改 Driver 的配置。
 
         # max_queue_size
         max_queue_size = ray.get(self.components["rollouter"].get_max_queue_size.remote())
@@ -129,12 +140,7 @@ class FullyAsyncTaskRunner:
 
     def _create_rollouter(self, config) -> None:
         print("[ASYNC MAIN] Starting create rollouter...")
-        rollouter = FullyAsyncRollouter.remote(
-            config=config,
-            tokenizer=self.components["tokenizer"],
-            processor=self.components["processor"],
-            device_name=config.trainer.device,
-        )
+        rollouter = self.components["rollouter"]  # 复用已经解析预算的 Rollouter，避免重复创建数据集。
 
         # set_hybrid_worker_group must be called BEFORE init_workers() so that
         # _init_async_rollout_manager can pass the hybrid WG to ALM.create().
@@ -165,6 +171,7 @@ class FullyAsyncTaskRunner:
             device_name=config.trainer.device,
         )
 
+        ray.get(trainer.set_total_train_steps.remote(self.components["total_train_steps"]))  # 初始化进度条。
         ray.get(trainer.init_workers.remote())
         self.components["trainer"] = trainer
         print("[ASYNC MAIN] FullyAsyncTrainer created and initialized successfully")

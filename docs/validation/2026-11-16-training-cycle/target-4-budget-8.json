@@ -1,0 +1,12 @@
+{
+  "kind": "offline_simulation",
+  "target_groups": 4,
+  "candidate_limit": 8,
+  "registered_candidates": 8,
+  "generation_calls": 6,
+  "accepted_groups": 4,
+  "queue_delivered_groups": 4,
+  "target_reached": true,
+  "pending_reservations": 0,
+  "passed": true
+}

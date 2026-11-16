@@ -10,7 +10,7 @@ from fully_async_policy.unittest.test_window_accounting import RECIPE_DIR, load_
 
 
 def make_rollouter(methods):  # 构造仅含受测真实方法的对象。
-    cls = load_class("fully_async_rollouter.py", "FullyAsyncRollouter", methods)  # 保留完整方法体。
+    cls = load_class("fully_async_rollouter.py", "FullyAsyncRollouter", methods | {"_send_eof"})  # 保留完整方法体。
     tree = ast.parse((RECIPE_DIR / "detach_utils.py").read_text())  # 加载真实 helper 与异常回调。
     names = {"safe_create_task", "task_exception_handler"}  # 只隔离无关依赖。
     nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]  # 选取原文。
@@ -25,6 +25,11 @@ def make_rollouter(methods):  # 构造仅含受测真实方法的对象。
 
     getattr(cls, next(iter(methods))).__globals__["safe_create_task"] = create  # 方法共享同一全局命名空间。
     obj = cls()  # 跳过分布式初始化。
+    obj.checkpointing = False  # 原生命周期场景不与保存交错。
+    obj.checkpoint_ready = asyncio.Event()  # 真实保存屏障。
+    obj.checkpoint_ready.set()  # 允许正常 EOF。
+    obj.accounting_lock = asyncio.Lock()  # EOF 与快照互斥。
+    obj._target_reached = lambda: False  # 原生命周期场景没有训练目标。
     obj.lock = asyncio.Lock()  # 使用真实调度锁。
     obj._resume_event = asyncio.Event()  # 使用真实恢复事件。
     obj.message_queue_client = object()  # fit 只要求客户端已经设置。
